@@ -1,0 +1,70 @@
+test_that("the JSON layouts give the same data", {
+  want <- data.frame(a = c(1, 2.5, NA), b = c("x", NA, "\u00e9\n\"q\""), c = c(NA, TRUE, FALSE))
+  nd <- "{\"a\":1,\"b\":\"x\"}\n{\"a\":2.5,\"b\":null,\"c\":true}\n\n{\"c\":false,\"b\":\"\\u00e9\\n\\\"q\\\"\"}\n"
+  arr <- " [ {\"a\":1,\"b\":\"x\"},\n{\"a\":2.5,\"b\":null,\"c\":true} , {\"c\":false,\"b\":\"\\u00e9\\n\\\"q\\\"\"}]\n"
+  pretty <- "{\n  \"a\": 1,\n  \"b\": \"x\"\n}\n{\n  \"a\": 2.5,\n  \"b\": null,\n \"c\" : true}\n{\"c\":false,\"b\":\"\\u00e9\\n\\\"q\\\"\"}"
+  everywhere({
+    expect_identical(rf(nd), want)
+    expect_identical(rf(arr), want)
+    expect_identical(rf(pretty), want)
+    expect_identical(read_fast_json(csv(arr)), want)
+  })
+  expect_identical(attr(read_fast_schema(csv(nd)), "format"), "ndjson")
+  expect_identical(attr(read_fast_schema(csv(arr)), "format"), "json")
+})
+
+test_that("nested values, brackets in strings and escapes", {
+  everywhere({
+    d <- rf("[{\"id\":1,\"n\":{\"k\":[1,{\"z\":\"}]\"}]},\"s\":\"a{b[\\\\\"},{\"id\":2,\"n\":[],\"s\":\"\\ud83d\\ude00 \\/ \\t\"},{\"id\":3}]")
+    expect_identical(d$id, 1:3)
+    expect_identical(d$n, c("{\"k\":[1,{\"z\":\"}]\"}]}", "[]", NA))
+    expect_identical(d$s, c("a{b[\\", "\U1f600 / \t", NA))
+  })
+})
+
+test_that("keys and types that appear late are found", {
+  n <- 60000
+  x <- sprintf("{\"i\":%d,\"s\":\"v%d\"}", seq_len(n), seq_len(n) %% 7)
+  x[n - 100] <- "{\"i\":0.5,\"s\":12,\"late\":[1]}"
+  x[n - 50] <- "{\"late\":\"t\",\"other\":true}"
+  for (th in c(1, 3)) for (txt in list(paste0(x, "\n"), c("[", paste(x, collapse = ","), "]"))) {
+    d <- rf(txt, threads = th)
+    expect_identical(names(d), c("i", "s", "late", "other"))
+    expect_identical(dim(d), c(as.integer(n), 4L))
+    expect_identical(d$i[c(1, n - 100, n - 50, n)], c(1, 0.5, NA, n))
+    expect_identical(d$s[c(1, n - 100, n - 50)], c("v1", "12", NA))
+    expect_identical(which(!is.na(d$late)), as.integer(c(n - 100, n - 50)))
+    expect_identical(d$late[c(n - 100, n - 50)], c("[1]", "t"))
+    expect_identical(which(d$other), as.integer(n - 50))
+  }
+})
+
+test_that("JSON dates, big numbers, types and selection", {
+  txt <- "{\"d\":\"2024-01-31\",\"t\":\"2024-01-31T10:00:00Z\",\"n\":9007199254740993,\"z\":\"0012\"}\n"
+  expect_warning(d <- rf(txt), "2\\^53")
+  expect_identical(d$d, as.Date("2024-01-31"))
+  expect_equal(as.numeric(d$t), 1706695200)
+  expect_identical(d$z, "0012")
+  expect_identical(rf(txt, bigint = "character")$n, "9007199254740993")
+  expect_identical(rf(txt, col_select = c("z", "d")), data.frame(z = "0012", d = as.Date("2024-01-31")))
+  expect_identical(rf(txt, col_types = c(z = "integer", n = "character"))$z, 12L)
+})
+
+test_that("broken JSON is an error, not a guess", {
+  expect_error(rf("[{\"a\":1},{\"a\":2"), "incomplete")
+  expect_error(rf("{\"a\":1}\n{\"a\":}\n"), "Invalid JSON in record 2")
+  expect_error(rf("{\"a\":1}\n{\"a\" 1}\n"), "Invalid JSON in record 2")
+  everywhere(expect_error(rf("{\"a\":1}\n{\"a\":2,\"b\":{\"c\":3}\n"), "Invalid JSON|incomplete"))
+  expect_error(rf("[1,2,3]", format = "json"), "objects")
+  expect_error(rf("a,b\n1,2\n", format = "json"), "does not look like JSON")
+  expect_identical(dim(rf("[]")), c(0L, 0L))
+})
+
+test_that("cut off and misplaced records are errors, not lost rows", {
+  expect_error(rf('[{"a":1},{"a":2}'), "incomplete")
+  expect_error(rf('[{"a":1},{"a":2},'), "incomplete")
+  expect_error(rf('{"a":1}\n{"a":2} {"a":3}\n'), "record 2")
+  expect_error(rf('{"a":1}\n{"a":2}\n]\n'), "record 3")
+  everywhere(expect_identical(rf('{"a":1}\n{"a":2},\n\n {"a":3} \r\n'), data.frame(a = 1:3)))
+  everywhere(expect_identical(rf('{"a":1} {"a":2}\n{"a":3}'), data.frame(a = 1:3)))
+})

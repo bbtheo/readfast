@@ -1,0 +1,324 @@
+// The multithreaded reader. Nothing in here calls the R API; the glue in
+// rinit.cpp allocates the columns and interns strings through Consumer.
+#ifndef READFAST_ENGINE_H
+#define READFAST_ENGINE_H
+#include "common.h"
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace rf {
+
+static const size_t LEAD = 64;    // readable bytes in front of a chunk
+static const size_t PAD = 256;    // readable bytes behind it
+static const uint32_t NA_BIT = 0x80000000u;
+static const uint32_t NA_CODE = 0xffffffffu;
+
+struct Error { std::string msg; };
+
+// ---- input ----
+struct Source {
+  int fd = -1;
+  void* handle = nullptr;   // Windows
+  const char* mem = nullptr;
+  uint64_t size = 0;
+  uint64_t id = 0;          // tells whether a path still leads to the same file
+  bool open_file(const char* path);
+  void close_file();
+  void read(uint64_t off, char* dst, size_t n) const;  // throws Error
+  ~Source() { close_file(); }
+};
+
+// A window of the file. p[0] is the byte at `off`; p[-LEAD .. avail+PAD) is readable.
+struct Buf {
+  char* mem = nullptr;
+  size_t cap = 0;
+  char* p = nullptr;
+  uint64_t off = 0;
+  size_t avail = 0;
+  bool eof = false;
+  void reserve(size_t n);   // room for n bytes from p, keeping content
+  void load(const Source& s, uint64_t at, size_t n, uint64_t start, char eol);
+  void more(const Source& s, size_t n, char eol);
+  void pad(char eol);
+  ~Buf();
+};
+
+// ---- strings ----
+// Strings of one column from one chunk: string r is bytes[ends[r-1], ends[r]).
+struct Block {
+  uint64_t row0 = 0;
+  uint32_t nrow = 0;
+  const uint32_t* ends = nullptr;
+  const char* bytes = nullptr;
+  uint32_t start(uint32_t r) const { return r ? ends[r - 1] & ~NA_BIT : 0; }
+};
+
+// Column whose R strings are only created when something looks at them.
+// The strings of a column, regrouped by their place in R's string table. See "making many
+// strings" in rinit.cpp. Each entry is the row (4 bytes), the length (4 bytes) and the text.
+struct LazyCol;
+struct Grouped {
+  static const int GROUPS = 2048, PER_SEG = 64;   // memory is held in segments of 64 groups
+  uint64_t n = 0;                                 // strings, without missing and empty ones
+  ~Grouped();
+  void build(const LazyCol& c, uint64_t total);   // total: strings about to be made
+  const char* begin(int g) const { return seg_[g / PER_SEG] + (g % PER_SEG ? end_[g - 1] : 0); }
+  const char* end(int g) const { return seg_[g / PER_SEG] + end_[g]; }
+  void drop(int seg);
+ private:
+  char* seg_[GROUPS / PER_SEG] = {};
+  uint64_t end_[GROUPS] = {};
+};
+
+struct LazyCol {
+  std::vector<Block> blocks;   // sorted by row0 once the read has finished
+  std::vector<char*> mem;
+  uint64_t bytes = 0;          // allocated
+  uint64_t n = 0;
+  uint64_t blanks = 0;         // non-missing "" values
+  bool latin1 = false;
+  uint64_t made = 0;           // R strings created one at a time so far
+  int threads = 1;             // for regrouping
+  std::unique_ptr<Grouped> grouped;
+  void drop_blocks();
+  ~LazyCol();
+};
+extern std::atomic<uint64_t> live_bytes;  // held by all LazyCol objects
+
+// S_DICT: few distinct values, sent to the main thread as codes into a dictionary.
+// S_BLOCK: many distinct values, kept as text in a LazyCol.
+enum StrMode : uint8_t { S_DICT, S_BLOCK };
+
+// What the main thread needs to turn one chunk of a dictionary column into R strings.
+struct StrOut {
+  bool reset = false;              // forget earlier codes of this worker
+  std::vector<uint32_t> codes;     // one per row
+  std::vector<uint32_t> ulen, ufirst;  // new dictionary entries: length and first row
+  std::vector<char> ubytes;
+};
+
+struct ChunkOut {
+  int worker = 0;
+  uint64_t row0 = 0;
+  uint32_t nrow = 0;
+  std::vector<StrOut> str;   // one per column (unused entries stay empty)
+};
+
+// Collects the strings of one column in one worker.
+class StrCol {
+ public:
+  StrMode mode = S_DICT;
+  void begin(StrOut* out, LazyCol* lazy, std::mutex* mu, uint64_t row0, uint32_t nrow);
+  void add(const char* p, uint32_t len);
+  void add_na();
+  void add_unescaped(const char* p, uint32_t len, char quote);  // collapses doubled quotes
+  void push(const char* p, uint32_t len);   // add() and add_na() for other files
+  void push_na();
+  void end();
+ private:
+  struct Slot { uint64_t h; uint32_t code; };
+  struct Entry { uint32_t off, len; };
+  StrOut* out_ = nullptr;
+  LazyCol* lazy_ = nullptr;
+  std::mutex* mu_ = nullptr;
+  bool fresh_ = true;
+  uint32_t r_ = 0, nrow_ = 0;
+  uint64_t row0_ = 0;
+  // dictionary
+  std::vector<Slot> tab_;
+  std::vector<Entry> dict_;
+  std::vector<char> pool_;
+  // blocks
+  uint32_t* ends_ = nullptr;
+  char* bytes_ = nullptr;
+  size_t pos_ = 0, room_ = 0;
+  uint64_t blanks_ = 0;
+  char* arena_ = nullptr;
+  size_t acap_ = 0, aused_ = 0, anext_ = 65536;
+  std::vector<char> tmp_;
+  void grow_dict();
+  void grow_bytes(size_t need);
+  char* arena(size_t n);
+};
+
+// ---- columns ----
+struct Col {
+  std::string name;
+  Type type = T_NA;
+  bool forced = false;   // type given by the user: bad values become NA
+  bool active = true;    // parsed in the current pass
+  void* dest = nullptr;
+  StrMode strmode = S_DICT;
+  bool keep_lazy = false;               // S_BLOCK: leave the strings for later
+  std::unique_ptr<LazyCol> lazy;
+  std::atomic<uint8_t> cur{T_NA};       // widest type seen
+  std::atomic<uint64_t> nbad{0}, bad_row{UINT64_MAX};
+  std::atomic<bool> inexact{false};     // whole numbers above 2^53 stored as double
+  std::atomic<bool> blank{false};       // only blanks so far, and blanks are not missing
+  std::vector<uint64_t> sample;         // hashes of some of the strings
+  void widen(Type t) {
+    uint8_t c = cur.load(std::memory_order_relaxed);
+    while (!cur.compare_exchange_weak(c, join((Type)c, t))) {}
+  }
+};
+
+enum BigInt : uint8_t { BIG_DOUBLE, BIG_INT64, BIG_CHAR };
+enum Format : uint8_t { F_AUTO, F_DELIM, F_JSON, F_NDJSON, F_LINES };
+
+struct Options {
+  Format format = F_AUTO;
+  bool delim_auto = true, dec_auto = true;
+  int header = -1;          // -1 auto, 0 no, 1 yes
+  uint64_t skip = 0;
+  std::string comment;
+  uint64_t n_max = UINT64_MAX;
+  bool fill = false;
+  bool lazy = true;
+  bool latin1 = false;
+  bool all_char = false;    // no type guessing
+  BigInt big = BIG_DOUBLE;
+  int threads = 1;
+  size_t chunk = 131072;
+};
+
+enum QMode : uint8_t { Q_NONE, Q_FAST, Q_SLOW };   // how to deal with quotes
+
+// One of the files that become the data frame.
+struct File {
+  std::string path;
+  std::string name;           // for messages
+  const char* mem = nullptr;  // the contents, if they are in memory
+  uint64_t size = 0, id = 0;
+  uint64_t start = 0;         // first byte of data
+  uint64_t row0 = 0, nrow = 0;
+  size_t chunk0 = 0, nchunk = 0;
+  Format format = F_AUTO;
+  bool array = false;         // JSON: the records are inside [ ]
+  QMode quotes = Q_NONE;
+  std::vector<uint32_t> pos;  // where column j is, if the order differs from the first file
+  size_t at(size_t j) const { return j < pos.size() ? pos[j] : j; }
+};
+
+struct Chunk {
+  uint64_t off;
+  uint64_t row0;
+  uint32_t total;   // rows that start in this chunk
+  uint32_t nrow;    // of which wanted (n_max)
+  uint32_t first, last;  // JSON: offsets of the first and last record
+  uint8_t state;    // quote state at the first byte
+  bool blank;       // contains blank lines
+  uint32_t file;
+};
+
+struct Consumer {
+  virtual bool consume(ChunkOut& c) = 0;  // false: stop, R raised an error
+  virtual bool interrupted() = 0;
+  virtual ~Consumer() {}
+};
+
+struct Worker {
+  Source src;             // the file it is working on, if there are several
+  uint32_t file = UINT32_MAX;
+  Buf buf, alt;
+  std::vector<uint32_t> idx;
+  std::vector<StrCol> str;
+  std::vector<double> scratch;
+  struct Extra { Type type; uint64_t row; };
+  std::unordered_map<std::string, Extra> extra;   // JSON keys the sample did not show
+};
+
+// A chunk split into fields.
+struct Fields {
+  const char* buf;
+  const uint32_t* ix;   // ix[-1] is the separator in front of the first field
+  const uint32_t* end;
+  uint32_t nrow;
+  bool cr;
+};
+
+class Engine {
+ public:
+  std::vector<File> files;
+  Dialect d;
+  Options opt;
+  std::deque<Col> cols;   // deque: Col is not movable
+  std::vector<Chunk> chunks;
+  uint64_t nrow = 0;
+  std::string err;
+
+  void detect();                    // dialect, header, names
+  void count();                     // rows per chunk
+  void infer();                     // column types from a sample
+  void parse(Consumer* c);          // fill the active columns
+  bool settle();                    // after parse(): true if another pass is needed
+  int json_column(const std::string& raw);   // finds or adds the column for a key
+  bool extend = true;               // JSON: keys missing from the sample become columns
+  int nthreads(uint64_t bytes) const;
+  bool json() const { return opt.format == F_JSON || opt.format == F_NDJSON; }
+
+ private:
+  Source src_;            // stays open if there is just one file
+  uint32_t open_ = UINT32_MAX;
+  std::vector<std::string> head_;   // header of the first file
+  bool header_ = false;
+  bool crlf_ = false;
+  std::atomic<bool> stop_{false};
+  std::mutex mu_;
+  uint64_t err_row_ = UINT64_MAX;
+  std::vector<std::unique_ptr<Worker>> workers_;
+
+  void fail(const std::string& m, uint64_t row = 0);
+  void check();
+  template <class F> void run(int threads, F f);
+  void each_chunk(size_t from, size_t to, const std::function<void(Worker&, size_t)>& f);
+  void each_file(const std::vector<uint32_t>& which, const std::function<void(Worker&, uint32_t)>& f);
+  const Source& open(Worker& w, uint32_t file);
+  uint64_t todo() const;
+  void layout();
+  void number_rows();
+  // Runs f. If there are several files, errors tell which one is to blame.
+  template <class F> void named(uint32_t file, F f) {
+    try { f(); }
+    catch (const Error& e) {
+      if (files.size() == 1) throw;
+      throw Error{files[file].name + ": " + e.msg};
+    }
+  }
+
+  // delimited text (delim.cpp)
+  uint64_t top(const Source& s, Buf& b, bool first);
+  void detect_first(Worker& w, uint32_t file);
+  void detect_other(Worker& w, uint32_t file, uint32_t first);
+  size_t count_slow(Worker& w, File& f, uint64_t limit);
+  void widths();
+  uint32_t* index_slow(const char* p, size_t len, uint32_t base, uint8_t* st, uint32_t* out);
+  Fields split(Worker& w, const Chunk& c, size_t span, bool known, bool fix = true);
+  void regularize(Worker& w, Fields* f, uint64_t row0);
+  void read_delim(Worker& w, const Chunk& c, ChunkOut* o);
+  void infer_col(Worker& w, Col& c, const Fields& f, size_t j, size_t from, Type t);
+  size_t typed(Type t, const Fields& f, size_t j, size_t from, bool lz, void* dest, Col* col);
+  void strings(StrCol& s, const Fields& f, size_t j);
+
+  // JSON (json.cpp)
+  bool detect_json(const char* p, size_t n, bool eof, File* f);   // false: needs a longer sample
+  void count_json();
+  void infer_json();
+  void read_json(Worker& w, const Chunk& c, ChunkOut* o);
+  const char* load_records(Worker& w, const Chunk& c, size_t span);
+  bool merge_extra();
+  std::unordered_map<std::string, int> keys_;   // raw key to column
+  std::vector<std::string> quoted_;             // raw key of each column, closing quote, padding
+};
+
+uint64_t hash_bytes(const char* p, size_t n);
+std::string format(const char* fmt, ...);
+
+}  // namespace rf
+#endif

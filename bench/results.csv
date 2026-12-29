@@ -1,0 +1,133 @@
+reader,file,threads,seconds,mb,rows,cols
+"fread","numeric.csv",1,0.783,584,5000000,10
+"duckdb","numeric.csv",1,2.522,773,5000000,10
+"fread","numeric.csv",6,0.232,588,5000000,10
+"duckdb","numeric.csv",6,2.426,924,5000000,10
+"fread","numeric.csv",1,0.781,584,5000000,10
+"duckdb","numeric.csv",1,2.381,773,5000000,10
+"fread","numeric.csv",6,0.216,589,5000000,10
+"duckdb","numeric.csv",6,2.400,890,5000000,10
+"fread","numeric.csv",1,0.790,584,5000000,10
+"duckdb","numeric.csv",1,2.410,773,5000000,10
+"fread","numeric.csv",6,0.303,589,5000000,10
+"duckdb","numeric.csv",6,2.391,890,5000000,10
+"fread","mixed.csv",1,5.573,913,5000000,8
+"duckdb","mixed.csv",1,6.301,954,5000000,8
+"fread","mixed.csv",6,5.438,916,5000000,8
+"duckdb","mixed.csv",6,6.241,954,5000000,8
+"fread","mixed.csv",1,5.653,913,5000000,8
+"duckdb","mixed.csv",1,6.196,954,5000000,8
+"fread","mixed.csv",6,5.440,916,5000000,8
+"duckdb","mixed.csv",6,6.131,1035,5000000,8
+"fread","mixed.csv",1,5.612,913,5000000,8
+"duckdb","mixed.csv",1,6.274,954,5000000,8
+"fread","mixed.csv",6,5.415,916,5000000,8
+"duckdb","mixed.csv",6,6.278,1035,5000000,8
+"fread","quoted.csv",1,5.667,932,5000000,8
+"duckdb","quoted.csv",1,6.855,954,5000000,8
+"fread","quoted.csv",6,5.266,935,5000000,8
+"duckdb","quoted.csv",6,6.358,955,5000000,8
+"fread","quoted.csv",1,5.688,932,5000000,8
+"duckdb","quoted.csv",1,6.338,954,5000000,8
+"fread","quoted.csv",6,5.414,935,5000000,8
+"duckdb","quoted.csv",6,6.277,1024,5000000,8
+"fread","quoted.csv",1,5.735,932,5000000,8
+"duckdb","quoted.csv",1,6.310,954,5000000,8
+"fread","quoted.csv",6,5.343,934,5000000,8
+"duckdb","quoted.csv",6,6.262,1024,5000000,8
+"fread","strings.csv",1,10.619,1572,5000000,6
+"duckdb","strings.csv",1,16.699,1677,5000000,6
+"fread","strings.csv",6,10.340,1576,5000000,6
+"duckdb","strings.csv",6,16.413,1717,5000000,6
+"fread","strings.csv",1,10.525,1572,5000000,6
+"duckdb","strings.csv",1,16.328,1677,5000000,6
+"fread","strings.csv",6,10.566,1576,5000000,6
+"duckdb","strings.csv",6,16.614,1717,5000000,6
+"fread","strings.csv",1,10.316,1572,5000000,6
+"duckdb","strings.csv",1,16.482,1677,5000000,6
+"fread","strings.csv",6,10.578,1576,5000000,6
+"duckdb","strings.csv",6,16.366,1748,5000000,6
+"duckdb","mixed.ndjson",1,3.004,399,2000000,8
+"duckdb","mixed.ndjson",6,2.764,399,2000000,8
+"duckdb","mixed.ndjson",1,2.986,399,2000000,8
+"duckdb","mixed.ndjson",6,2.785,399,2000000,8
+"duckdb","mixed.ndjson",1,2.992,399,2000000,8
+"duckdb","mixed.ndjson",6,2.794,399,2000000,8
+"duckdb","mixed.json",1,3.316,399,2000000,8
+"duckdb","mixed.json",6,3.042,398,2000000,8
+"duckdb","mixed.json",1,3.317,399,2000000,8
+"duckdb","mixed.json",6,3.043,399,2000000,8
+"duckdb","mixed.json",1,3.292,399,2000000,8
+"duckdb","mixed.json",6,3.043,399,2000000,8
+"readfast","quoted.csv",1,0.749,289,5000000,8
+"readfast, lazy = FALSE","quoted.csv",1,2.007,622,5000000,8
+"readfast","quoted.csv",6,0.203,293,5000000,8
+"readfast, lazy = FALSE","quoted.csv",6,1.469,645,5000000,8
+"readfast","mixed.json",1,0.606,117,2000000,8
+"readfast, lazy = FALSE","mixed.json",1,1.047,248,2000000,8
+"readfast","mixed.json",6,0.146,118,2000000,8
+"readfast, lazy = FALSE","mixed.json",6,0.583,269,2000000,8
+"readfast","quoted.csv",1,0.723,289,5000000,8
+"readfast, lazy = FALSE","quoted.csv",1,1.998,622,5000000,8
+"readfast","quoted.csv",6,0.200,293,5000000,8
+"readfast, lazy = FALSE","quoted.csv",6,1.458,645,5000000,8
+"readfast","mixed.json",1,0.641,117,2000000,8
+"readfast, lazy = FALSE","mixed.json",1,1.043,248,2000000,8
+"readfast","mixed.json",6,0.147,118,2000000,8
+"readfast, lazy = FALSE","mixed.json",6,0.584,269,2000000,8
+"readfast","quoted.csv",1,0.765,289,5000000,8
+"readfast, lazy = FALSE","quoted.csv",1,2.001,622,5000000,8
+"readfast","quoted.csv",6,0.197,293,5000000,8
+"readfast, lazy = FALSE","quoted.csv",6,1.486,645,5000000,8
+"readfast","mixed.json",1,0.612,117,2000000,8
+"readfast, lazy = FALSE","mixed.json",1,1.045,248,2000000,8
+"readfast","mixed.json",6,0.145,118,2000000,8
+"readfast, lazy = FALSE","mixed.json",6,0.570,269,2000000,8
+"readfast","mixed.csv",1,0.643,290,5000000,8
+"readfast, lazy = FALSE","mixed.csv",1,1.979,622,5000000,8
+"readfast","mixed.csv",6,0.188,294,5000000,8
+"readfast, lazy = FALSE","mixed.csv",6,1.475,645,5000000,8
+"readfast","mixed.csv",1,0.649,290,5000000,8
+"readfast, lazy = FALSE","mixed.csv",1,1.956,622,5000000,8
+"readfast","mixed.csv",6,0.187,294,5000000,8
+"readfast, lazy = FALSE","mixed.csv",6,1.511,645,5000000,8
+"readfast","mixed.csv",1,0.643,290,5000000,8
+"readfast, lazy = FALSE","mixed.csv",1,2.025,622,5000000,8
+"readfast","mixed.csv",6,0.200,294,5000000,8
+"readfast, lazy = FALSE","mixed.csv",6,1.494,646,5000000,8
+"readfast","numeric.csv",1,0.439,289,5000000,10
+"readfast, lazy = FALSE","numeric.csv",1,0.401,289,5000000,10
+"readfast","numeric.csv",6,0.128,292,5000000,10
+"readfast, lazy = FALSE","numeric.csv",6,0.120,292,5000000,10
+"readfast","numeric.csv",1,0.412,289,5000000,10
+"readfast, lazy = FALSE","numeric.csv",1,0.393,289,5000000,10
+"readfast","numeric.csv",6,0.126,292,5000000,10
+"readfast, lazy = FALSE","numeric.csv",6,0.122,292,5000000,10
+"readfast","numeric.csv",1,0.395,289,5000000,10
+"readfast, lazy = FALSE","numeric.csv",1,0.402,289,5000000,10
+"readfast","numeric.csv",6,0.126,292,5000000,10
+"readfast, lazy = FALSE","numeric.csv",6,0.132,292,5000000,10
+"readfast","strings.csv",1,0.695,333,5000000,6
+"readfast, lazy = FALSE","strings.csv",1,4.446,1394,5000000,6
+"readfast","strings.csv",6,0.214,339,5000000,6
+"readfast, lazy = FALSE","strings.csv",6,3.620,1458,5000000,6
+"readfast","strings.csv",1,0.651,333,5000000,6
+"readfast, lazy = FALSE","strings.csv",1,4.435,1394,5000000,6
+"readfast","strings.csv",6,0.220,339,5000000,6
+"readfast, lazy = FALSE","strings.csv",6,3.759,1458,5000000,6
+"readfast","strings.csv",1,0.646,333,5000000,6
+"readfast, lazy = FALSE","strings.csv",1,4.301,1394,5000000,6
+"readfast","strings.csv",6,0.237,339,5000000,6
+"readfast, lazy = FALSE","strings.csv",6,3.514,1458,5000000,6
+"readfast","mixed.ndjson",1,0.594,117,2000000,8
+"readfast, lazy = FALSE","mixed.ndjson",1,1.034,248,2000000,8
+"readfast","mixed.ndjson",6,0.145,118,2000000,8
+"readfast, lazy = FALSE","mixed.ndjson",6,0.561,269,2000000,8
+"readfast","mixed.ndjson",1,0.592,117,2000000,8
+"readfast, lazy = FALSE","mixed.ndjson",1,1.074,248,2000000,8
+"readfast","mixed.ndjson",6,0.153,118,2000000,8
+"readfast, lazy = FALSE","mixed.ndjson",6,0.574,269,2000000,8
+"readfast","mixed.ndjson",1,0.592,117,2000000,8
+"readfast, lazy = FALSE","mixed.ndjson",1,1.023,248,2000000,8
+"readfast","mixed.ndjson",6,0.157,118,2000000,8
+"readfast, lazy = FALSE","mixed.ndjson",6,0.576,269,2000000,8

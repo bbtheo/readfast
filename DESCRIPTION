@@ -1,0 +1,18 @@
+Package: readfast
+Title: Fast, Dependency-Free Reader for Delimited Text and JSON
+Version: 0.1.0
+Authors@R: person("Theo", "Blauberg", email = "theo.blauberg@outlook.com",
+    role = c("aut", "cre"), comment = c(ORCID = "0000-0003-1780-0365"))
+Description: Reads comma, tab and otherwise delimited text, 'JSON', newline
+    delimited 'JSON' and plain lines into data frames. Parsing is
+    multithreaded and uses SIMD instructions where the processor has them.
+    Files are streamed through small buffers instead of being mapped or
+    loaded, so memory use stays close to the size of the result. Has no
+    dependencies beyond base R.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Depends: R (>= 4.1.0)
+Suggests: testthat (>= 3.0.0)
+Config/testthat/edition: 3
+Roxygen: list(markdown = TRUE)
+Config/roxygen2/version: 8.0.0

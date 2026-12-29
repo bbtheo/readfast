@@ -1,0 +1,221 @@
+test_that("types are detected", {
+  everywhere({
+    d <- rf("i,d,b,s,day,at,big,none\n1,1.5,TRUE,x,2024-02-29,2024-01-02 03:04:05,3000000000,\n-2,1e-3,false,y,1969-12-31,1970-01-01T00:00:00.25Z,-5,NA\n")
+    expect_identical(vapply(d, typeof, ""), c(i = "integer", d = "double", b = "logical", s = "character",
+                                              day = "double", at = "double", big = "double", none = "logical"))
+    expect_identical(d$i, c(1L, -2L))
+    expect_identical(d$d, c(1.5, 1e-3))
+    expect_identical(d$b, c(TRUE, FALSE))
+    expect_identical(d$day, as.Date(c("2024-02-29", "1969-12-31")))
+    expect_equal(as.numeric(d$at), c(1704164645, 0.25))
+    expect_s3_class(d$at, "POSIXct")
+    expect_identical(d$big, c(3e9, -5))
+    expect_identical(d$none, c(NA, NA))
+  })
+})
+
+test_that("integers of every width and sign are exact", {
+  x <- unique(as.integer(c(0, outer(c(1, -1), c(10^(0:9), 10^(0:9) - 1, 10^(1:9) + 7, 2147483647, 12345678, 123456789)))))
+  everywhere({
+    expect_identical(rf(c("x\n", paste0(x, "\n")))$x, x)
+    expect_identical(rf(c("a,x\r\n", paste0("q,", x, "\r\n")))$x, x)
+  })
+})
+
+test_that("doubles are correctly rounded", {
+  set.seed(42)
+  bits <- function(n) { r <- readBin(as.raw(sample(0:255, 8 * n, TRUE)), "double", n); r[is.finite(r)] }
+  x <- c(0, 0.1, 0.5, 123.456, 1e22, 1e23, 5e-324, 2.2250738585072014e-308, 1.7976931348623157e308,
+         9007199254740993, 4503599627370496.5, bits(3000), rnorm(3000), runif(3000) * 10^sample(-8:8, 3000, TRUE))
+  text <- c(sprintf("%.17g", x), sprintf("%.15g", x), sprintf("%.3f", x[abs(x) < 1e15]),
+            "1.", ".5", "-.5", "+1.5", "1E5", "1e+5", "123456789012345678901234567890", "0.000000000000000000000000000012345678901234567890",
+            "9007199254740993.0", "1.00000000000000011102230246251565404236316680908203125", "-0.0")
+  want <- vapply(text, function(t) scan(text = t, quiet = TRUE, what = 0), 0, USE.NAMES = FALSE)
+  # R's own parser is not always correctly rounded, so go through the exact value instead.
+  exact <- as.numeric(system2("python3", c("-c", shQuote("import sys\nfor l in sys.stdin: print(float(l).hex())")),
+                              input = text, stdout = TRUE))
+  skip_if(length(exact) != length(text), "python3 is needed for exact reference values")
+  everywhere({
+    got <- rf(c("x\n", paste0(text, "\n")))$x
+    expect_identical(got, exact)
+    got <- rf(c("x,y\n", paste0(text, ",", rev(text), "\n")))
+    expect_identical(got$x, exact)
+    expect_identical(got$y, rev(exact))
+  })
+  expect_equal(want, exact)
+})
+
+test_that("special numbers", {
+  d <- rf("x\n1.5\nInf\n-inf\nNaN\nNA\n")
+  expect_identical(d$x, c(1.5, Inf, -Inf, NaN, NA))
+  expect_identical(1 / rf("x\n0.5\n-0.0\n")$x[2], -Inf)
+})
+
+test_that("things that only look like numbers stay text", {
+  for (bad in c("-", ".", "-.", "1.2.3", "1-2", "1e", "e5", "--1", "12a", "1 2", "0x10", "1,5"))
+    expect_identical(rf(c("x;y\n", "1;1\n", bad, ";2\n"), delim = ";", dec = ".")$x, c("1", bad), info = bad)
+  everywhere(expect_identical(rf("zip,n\n00712,0\n12345,0.5\n")$zip, c("00712", "12345")))
+  expect_identical(rf("x\n0\n-0\n0.5\n")$x, c(0, 0, 0.5))
+  expect_identical(rf("x\n1.5\n007.5\n")$x, c("1.5", "007.5"))
+  expect_identical(rf("x\n00712\n", col_types = "integer")$x, 712L)
+})
+
+test_that("impossible dates stay text", {
+  for (bad in c("2023-02-29", "2024-13-01", "2024-00-10", "2024-01-32", "2024-1-01", "1900-02-29"))
+    expect_identical(rf(c("x\n2024-01-01\n", bad, "\n"))$x, c("2024-01-01", bad), info = bad)
+  days <- seq(as.Date("1600-01-01"), as.Date("2400-12-31"), by = "13 days")
+  expect_identical(rf(c("x\n", paste0(format(days), "\n")))$x, as.Date(as.numeric(days)))
+  t <- rf("x\n2024-06-01T12:00:00+02:00\n2024-06-01 12:00\n2024-06-01\n2024-06-01T12:00:00-0530\n")$x
+  expect_identical(format(t, "%Y-%m-%d %H:%M:%S"), c("2024-06-01 10:00:00", "2024-06-01 12:00:00", "2024-06-01 00:00:00", "2024-06-01 17:30:00"))
+})
+
+test_that("a type that turns out too narrow late in the file loses nothing", {
+  n <- 200000
+  for (late in c("1.5", "3000000000", "oops", "2024-01-01")) {
+    x <- as.character(seq_len(n))
+    x[n - 777] <- late
+    d <- rf(c("k,x\n", paste0("a,", x, "\n")), threads = 3)
+    if (late == "1.5" || late == "3000000000") expect_identical(d$x, as.numeric(x)) else expect_identical(d$x, x)
+  }
+  x <- rep("", n); x[n - 5] <- "7"
+  expect_identical(rf(c("k,x\n", paste0("a,", x, "\n")))$x, as.integer(x))
+})
+
+test_that("quotes, escapes and embedded newlines", {
+  everywhere({
+    d <- rf("a,b\n\"x, y\",1\n\"line1\nline2\",2\n\"say \"\"hi\"\"\",3\n\"\",4\n,5\n\"NA\",6\nNA,7\n\"\"\"\",8\n")
+    expect_identical(d$a, c("x, y", "line1\nline2", "say \"hi\"", "", NA, "NA", NA, "\""))
+    expect_identical(d$b, 1:8)
+  })
+  expect_identical(rf("a,b\n\"1\",\"x\"\n\"NA\",\"y\"\n\"3\",\"z\"\n")$a, c(1L, NA, 3L))
+})
+
+test_that("quotes in odd places are taken literally", {
+  everywhere({
+    d <- rf("a,b\n5\" pipe,1\nplain,2\n6\" and 7\",3\n\"he said \"hi\" to me\",4\nx,5\n")
+    expect_identical(d$a, c("5\" pipe", "plain", "6\" and 7\"", "he said \"hi\" to me", "x"))
+    expect_identical(d$b, 1:5)
+  })
+  expect_error(rf("a,b\n1,\"never closed\n2,3\n"), "never closed")
+  expect_identical(rf("a,b\n1,\"x\n2,y\"\n", quote = "")$b, c("\"x", "y\""))
+})
+
+test_that("line endings, blank lines and missing final newline", {
+  want <- data.frame(a = 1:3, b = c("x", "y", "z"))
+  everywhere({
+    expect_identical(rf("a,b\n1,x\n2,y\n3,z"), want)
+    expect_identical(rf("a,b\r\n1,x\r\n2,y\r\n3,z\r\n"), want)
+    expect_identical(rf("a,b\r\n1,x\r\n2,y\r\n3,z"), want)
+    expect_identical(rf("a,b\n\n1,x\n\n\n2,y\n3,z\n\n\n"), want)
+    expect_identical(rf("\r\na,b\r\n1,x\r\n\r\n2,y\r\n\r\n\r\n3,z\r\n\r\n"), want)
+    expect_identical(rf("a\n1\n\n3\n")$a, c(1L, NA, 3L))
+  })
+  expect_identical(rf("a,b\r1,x\r2,y\r3,z\r"), want)
+  expect_identical(rf("\xef\xbb\xbfa,b\n1,x\n2,y\n3,z\n"), want)
+})
+
+test_that("ragged rows are reported or filled", {
+  everywhere({
+    expect_error(rf("a,b,c\n1,2,3\n4,5\n6,7,8\n"), "Row 2 has 2 fields, but 3 were expected")
+    expect_error(rf("a,b\n1,2\n4,5\n6,7,8\n", header = TRUE), "Row 3 has 3 fields")
+    expect_identical(rf("a,b,c\n1,2,3\n4\n\n6,7,8\n", fill = TRUE), data.frame(a = c(1L, 4L, 6L), b = c(2L, NA, 7L), c = c(3L, NA, 8L)))
+  })
+  expect_identical(names(rf("a,b\n1,2\n3,4\n5,6,7\n", fill = TRUE)), c("a", "b", "V3"))
+})
+
+test_that("delimiters and decimal commas are detected", {
+  for (s in c(",", "\t", ";", "|")) expect_identical(rf(sprintf("a%1$sb\n1%1$sx y\n2%1$sz: w\n", s)), data.frame(a = 1:2, b = c("x y", "z: w")), info = s)
+  expect_identical(rf("a;b\n1,5;x\n2,25;y\n"), data.frame(a = c(1.5, 2.25), b = c("x", "y")))
+  expect_identical(rf("a;b\n1.5;x,y\n2.25;y,z\n")$a, c(1.5, 2.25))
+  expect_identical(rf("just text\nmore words here\n")[[1]], "more words here")
+})
+
+test_that("headers are detected", {
+  expect_identical(names(rf("a,b\n1,2\n")), c("a", "b"))
+  expect_identical(rf("1,2\n3,4\n"), data.frame(V1 = c(1L, 3L), V2 = c(2L, 4L)))
+  expect_identical(names(rf("id,2019,2020\n7,1,2\n8,3,4\n")), c("id", "2019", "2020"))
+  expect_identical(names(rf("a,,a\n1,2,3\n")), c("a", "V2", "a"))
+  expect_identical(names(rf("b c\nr1 1 2\nr2 3 4\n")), c("V1", "b", "c"))
+  expect_identical(names(rf("a,b\n1,2,\n3,4,\n")), c("a", "b", "V3"))
+  expect_identical(names(rf("1,2\n3,4\n", header = TRUE)), c("1", "2"))
+  expect_identical(rf("a,b\nc,d\n", header = FALSE)$V1, c("a", "c"))
+  expect_identical(dim(rf("a,b\n")), c(0L, 2L))
+  expect_identical(dim(rf("")), c(0L, 0L))
+})
+
+test_that("skip, comment, n_max, select and types", {
+  txt <- "# made by x\n# y\na,b,c\n1,2,p\n3,4,q\n5,6,r\n"
+  everywhere({
+    expect_identical(rf(txt, comment = "#")$a, c(1L, 3L, 5L))
+    expect_identical(rf(txt, skip = 2)$a, c(1L, 3L, 5L))
+    expect_identical(rf(txt, skip = 2, n_max = 2)$c, c("p", "q"))
+    expect_identical(rf(txt, skip = 2, col_select = c("c", "a")), data.frame(c = c("p", "q", "r"), a = c(1L, 3L, 5L)))
+  })
+  expect_identical(dim(rf(txt, skip = 2, n_max = 0)), c(0L, 3L))
+  expect_error(rf(txt, skip = 2, col_select = "zz"), "no column called \"zz\"")
+  expect_identical(rf(txt, skip = 2, col_types = c(a = "character", b = "double")), data.frame(a = c("1", "3", "5"), b = c(2, 4, 6), c = c("p", "q", "r")))
+  expect_identical(rf(txt, skip = 2, col_types = "character")$b, c("2", "4", "6"))
+  expect_identical(names(rf(txt, skip = 2, col_types = c("guess", "skip", "guess"))), c("a", "c"))
+  expect_warning(d <- rf(txt, skip = 2, col_types = c(c = "integer")), "3 values could not be read as integer")
+  expect_identical(d$c, rep(NA_integer_, 3))
+  expect_error(rf(txt, col_types = "foo"), "Unknown column type")
+})
+
+test_that("missing value strings and trimming", {
+  expect_identical(rf("a,b\n-,x\n2,-\n", na = c("-", "")), data.frame(a = c(NA, 2L), b = c("x", NA)))
+  expect_identical(rf("a,b\nx,\ny,NA\n", na = "NA")$b, c("", NA))
+  everywhere({
+    expect_identical(rf("a, b\n 1 , x \n 2,y\n"), data.frame(a = 1:2, b = c("x", "y")))
+    expect_identical(rf("a,b\n1, x \n2,y\n", trim = FALSE)$b, c(" x ", "y"))
+  })
+})
+
+test_that("large whole numbers", {
+  txt <- "x\n9007199254740993\n1\n"
+  expect_warning(d <- rf(txt), "2\\^53")
+  expect_identical(d$x, c(9007199254740992, 1))
+  expect_identical(rf(txt, bigint = "character")$x, c("9007199254740993", "1"))
+  x <- rf("x\n9007199254740993\n\n-1\n", bigint = "integer64")$x
+  expect_s3_class(x, "integer64")
+  expect_identical(writeBin(unclass(x), raw()), as.raw(c(1, 0, 0, 0, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 128, rep(255, 8))))
+  expect_no_warning(rf("x\n9007199254740992\n"))
+})
+
+test_that("text encodings", {
+  expect_identical(rf("a\nTroms\u00f8\n\u65e5\u672c\n")$a, c("Troms\u00f8", "\u65e5\u672c"))
+  x <- read_fast(as.raw(c(0x61, 0x0a, 0x78, 0xf8, 0x0a)), encoding = "latin1")$a
+  expect_identical(enc2utf8(x), "x\u00f8")
+  expect_error(read_fast(as.raw(c(0xff, 0xfe, 0x61, 0x00))), "UTF-16")
+  expect_error(read_fast(as.raw(c(0x61, 0x2c, 0x00, 0x0a))), "NUL")
+})
+
+test_that("the start state of a chunk is right after a quoted newline", {
+  # The 64th byte of data is a newline inside quotes.
+  txt <- paste0("k,s\n", strrep("a", 58), ",\"xyz\n", "b\"\nc,d\n")
+  everywhere(expect_identical(rf(txt), data.frame(k = c(strrep("a", 58), "c"), s = c("xyz\nb", "d"))))
+  # The only \\r\\n of the file straddles the border.
+  txt <- paste0("k,s\n", strrep("a", 60), ",xy\r\nc,d\n")
+  everywhere(expect_identical(rf(txt)$s, c("xy", "d")))
+})
+
+test_that("results match base R on random files", {
+  set.seed(1)
+  for (i in 1:25) {
+    n <- sample(1:400, 1)
+    word <- function(n) vapply(seq_len(n), function(k) paste(sample(c(letters, ",", "\"", "\n", " x", "\u00e9", "7"), sample(1:20, 1), TRUE), collapse = ""), "")
+    d <- data.frame(i = sample(-1e6:1e6, n, TRUE), x = signif(rnorm(n) * 10^sample(-5:5, n, TRUE), 12), s = trimws(word(n)), l = sample(c(TRUE, FALSE, NA), n, TRUE), k = paste0("g", sample(3, n, TRUE)))
+    d$i[sample(n, n %/% 10)] <- NA
+    d$s[!nzchar(d$s)] <- "z"
+    f <- tempfile()
+    write.csv(d, f, row.names = FALSE, eol = sample(c("\n", "\r\n"), 1), fileEncoding = "UTF-8")
+    for (chunk in c(64L, 4096L)) for (s in c(TRUE, FALSE)) {
+      simd(s)
+      options(readfast.chunk = chunk)
+      got <- read_fast(f, threads = 2, col_types = c(l = "logical", i = "integer", x = "double", s = "character"))
+      expect_equal(got, d, tolerance = 0, info = paste(i, chunk, s))
+    }
+    unlink(f)
+  }
+  simd(TRUE)
+  options(readfast.chunk = NULL)
+})

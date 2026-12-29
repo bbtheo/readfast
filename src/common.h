@@ -1,0 +1,133 @@
+// Shared types. No R headers here: worker threads must never touch the R API.
+#ifndef READFAST_COMMON_H
+#define READFAST_COMMON_H
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "readfast needs a little-endian processor"
+#endif
+
+namespace rf {
+
+// Column types, ordered so that join() below stays readable.
+enum Type : uint8_t {
+  T_NA = 0,   // only missing values seen so far (becomes logical)
+  T_BOOL,
+  T_INT,      // fits in int32
+  T_I64,      // whole number that does not fit in int32
+  T_DBL,
+  T_DATE,
+  T_DTTM,
+  T_STR,
+  T_SKIP
+};
+
+// Smallest type that can hold values of both types.
+inline Type join(Type a, Type b) {
+  if (a == b || b == T_NA) return a;
+  if (a == T_NA) return b;
+  if (a >= T_INT && a <= T_DBL && b >= T_INT && b <= T_DBL) return a > b ? a : b;
+  if ((a == T_DATE && b == T_DTTM) || (a == T_DTTM && b == T_DATE)) return T_DTTM;
+  return T_STR;
+}
+
+static const uint64_t MAX_EXACT = (uint64_t)1 << 53;  // largest contiguous integer in a double
+
+inline uint64_t load8(const char* p) { uint64_t x; memcpy(&x, p, 8); return x; }
+inline uint32_t load4(const char* p) { uint32_t x; memcpy(&x, p, 4); return x; }
+inline uint16_t load2(const char* p) { uint16_t x; memcpy(&x, p, 2); return x; }
+
+// Values the workers need from R, copied once on the main thread.
+struct NaVals { int32_t i; double d; };
+extern NaVals NA;
+
+// Strings that mean "missing".
+struct NaSet {
+  int n = 0;
+  const char* s[32];
+  uint32_t len[32];
+  uint64_t lenmask = 0;  // bit k set when some NA string has length k (k < 64)
+  bool has(const char* p, size_t l) const {
+    if (l < 64 && !((lenmask >> l) & 1)) return false;
+    for (int i = 0; i < n; i++)
+      if (len[i] == l && memcmp(s[i], p, l) == 0) return true;
+    return false;
+  }
+};
+
+// Everything a field parser needs to know about the dialect.
+struct Dialect {
+  char delim = ',';
+  char quote = '"';     // '\0' disables quoting
+  char dec = '.';
+  char eol = '\n';
+  bool trim = true;
+  bool empty_na = true; // an unquoted empty field is missing
+  bool big_char = false;  // whole numbers a double cannot hold exactly become text
+  NaSet na;
+};
+
+// Per-chunk result of the counting pass, for both possible start states:
+// index 0 = chunk starts outside quotes, index 1 = inside.
+struct Count {
+  uint64_t rows[2];
+  bool bad[2];       // quotes in places RFC 4180 does not allow
+  bool blank[2];     // blank lines
+  bool odd;          // odd number of quotes in the chunk
+  bool any_quote, crlf, nul;
+};
+
+struct Kernels {
+  const char* name;
+  void (*count)(const char* p, size_t len, const Dialect& d, bool skip_blank, Count* out);
+  // Append positions (relative to base) of separators in p[0, len); len % 64 == 0.
+  // inq carries the in-quote state (0 or ~0) between calls. Returns new end of `out`.
+  uint32_t* (*index)(const char* p, size_t len, uint32_t base, const Dialect& d,
+                     bool quotes, uint64_t* inq, uint32_t* out);
+  // Column loops. Field r spans (ix[r*stride - 1], ix[r*stride]). They stop at the first
+  // field the fast path and the slow path both reject and return its row, else n.
+  size_t (*ints)(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
+                 const Dialect& d, bool lz_ok, int32_t* out);
+  size_t (*dbls)(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
+                 const Dialect& d, bool lz_ok, double* out);
+  // For each 64-byte block: quotes, backslashes, [ or {, ] or }.
+  void (*marks)(const char* p, size_t blocks, uint64_t (*out)[4]);
+};
+extern const Kernels* K;      // best set for this CPU
+extern const Kernels kernels_base;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#define RF_HAVE_AVX2 1
+extern const Kernels kernels_avx2;
+#endif
+
+// ---- scalar parsing (parse.cpp) ----
+struct Num {
+  bool is_int;     // no decimal point or exponent, and fits in int64
+  bool whole;      // digits only, whatever the size
+  bool lead_zero;  // written like 007, which is an identifier rather than a number
+  int64_t i;
+  double d;
+};
+extern const double POW10[23];
+bool parse_num(const char* s, const char* e, char dec, Num* out);
+double make_double(uint64_t m, int64_t exp10, bool neg, bool truncated,
+                   const char* s, const char* e, char dec);
+bool parse_date(const char* s, const char* e, double* out);
+bool parse_dttm(const char* s, const char* e, double* out);
+bool parse_bool(const char* s, const char* e, int32_t* out);
+
+// Strips blanks and surrounding quotes. Returns true when the field is missing.
+// *quoted is set when it was quoted.
+bool strip_field(const char*& s, const char*& e, const Dialect& d, bool* quoted);
+Type num_type(const Num& n, bool big_char);
+Type classify(const char* s, const char* e, const Dialect& d);
+
+// Slow paths for the column loops: 0 = value (or NA) stored, 1 = not this type.
+int slow_int(const char* s, const char* e, const Dialect& d, bool lz_ok, int32_t* out);
+int slow_dbl(const char* s, const char* e, const Dialect& d, bool lz_ok, double* out);
+int slow_i64(const char* s, const char* e, const Dialect& d, bool lz_ok, int64_t* out);
+
+}  // namespace rf
+#endif

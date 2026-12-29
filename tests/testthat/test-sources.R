@@ -1,0 +1,93 @@
+test_that("the fast kernels are in use where the CPU has them", {
+  cpu <- if (file.exists("/proc/cpuinfo")) readLines("/proc/cpuinfo", 40) else ""
+  skip_if_not(any(grepl("avx2", cpu)))
+  expect_identical(simd(), "avx2")
+})
+
+test_that("compressed files, connections, URLs and odd paths", {
+  want <- data.frame(a = 1:2, b = c("x", "y"))
+  txt <- c("a,b", "1,x", "2,y")
+  dir <- tempfile("with space \u00f8"); dir.create(dir)
+  p <- function(x) file.path(dir, x)
+  writeLines(txt, p("f.csv"))
+  for (z in c("gz", "bz2", "xz")) {
+    con <- switch(z, gz = gzfile, bz2 = bzfile, xz = xzfile)(p(z), "w"); writeLines(txt, con); close(con)
+    expect_identical(read_fast(p(z)), want, info = z)
+  }
+  expect_identical(read_fast(p("f.csv")), want)
+  expect_identical(read_fast(file(p("f.csv"))), want)
+  expect_identical(read_fast(textConnection(txt)), want)
+  expect_identical(read_fast(paste0("file://", normalizePath(p("f.csv")))), want)
+  expect_error(read_fast(p("nope.csv")), "does not exist")
+  expect_error(read_fast(dir), "does not exist")
+  expect_length(list.files(tempdir(), "^readfast-"), 0L)
+  file.create(p("empty")); expect_identical(dim(read_fast(p("empty"))), c(0L, 0L))
+  unlink(dir, recursive = TRUE)
+})
+
+test_that("lines", {
+  txt <- "  a, \"b\nNA\n\nlast"
+  everywhere(expect_identical(read_fast_lines(csv(txt)), c("  a, \"b", "NA", "", "last")))
+})
+
+test_that("lazy strings behave like ordinary ones", {
+  n <- 30000
+  x <- sprintf("id-%05d-%s", sample(n), strrep("z", sample(0:40, n, TRUE)))
+  x[c(5, n)] <- NA
+  txt <- c("k,x\n", paste0("a,", ifelse(is.na(x), "", x), "\n"))
+  lazy <- function(...) .Call(readfast:::C_rf_is_lazy, ...)
+  d <- rf(txt, threads = 2)
+  expect_true(lazy(d$x))
+  expect_false(lazy(d$k))
+  expect_identical(head(d$x), x[1:6])
+  expect_identical(d$x[c(n, 1, NA, n + 1, 0)], x[c(n, 1, NA, n + 1, 0)])
+  expect_identical(d$x[[7]], x[7])
+  expect_identical(d[d$x %in% x[10:12] & !is.na(d$x), "x"], x[10:12])
+  expect_identical(d$x, x)
+  y <- rf(txt)$x; y[3] <- "new"; expect_identical(y[2:4], c(x[2], "new", x[4]))
+  y <- rf(txt); z <- y; z$x[1:2] <- "new"
+  expect_identical(y$x, x); expect_identical(z$x, c("new", "new", x[-(1:2)]))
+  y <- rf(txt)$x; gc(); expect_identical(unserialize(serialize(y, NULL)), x)
+  y <- rf(txt)$x; expect_identical(order(y), order(x))
+  y <- rf(txt)$x; for (i in seq_along(y)) if (!identical(y[[i]], x[i])) stop(i); expect_false(lazy(y))
+  expect_false(lazy(rf(txt, lazy = FALSE)$x))
+  expect_identical(rf(txt, lazy = FALSE)$x, x)
+})
+
+test_that("strings are the same whichever way they are made", {
+  n <- 20000
+  x <- sprintf("a%d-%s", sample(n), strrep("\u00e9", sample(0:9, n, TRUE)))
+  y <- sample(c(x[1:9000], sprintf("%x", 1:9000 + 1e6)), n, TRUE)   # shares strings with x
+  x[c(1, 77, n)] <- NA
+  x[c(2, 300)] <- ""
+  field <- function(v) ifelse(is.na(v), "", ifelse(v == "", "\"\"", v))
+  txt <- c("k,x,y\n", paste0("q,", field(x), ",", y, "\n"))
+  want <- data.frame(k = "q", x = x, y = y)
+  both_orders(for (th in 1:3) for (lazy in c(TRUE, FALSE)) {
+    d <- rf(txt, lazy = lazy, threads = th)
+    expect_identical(d$x[3], x[3])                   # one string first, then all
+    expect_identical(d, want)
+    gc()
+    expect_identical(d, want)
+    e <- d
+    e$x[5] <- "new"
+    expect_identical(e$x[4:6], c(x[4], "new", x[6]))
+    expect_identical(unserialize(serialize(d, NULL)), want)
+    expect_identical(nchar(rf(txt, lazy = lazy, threads = th)$y), nchar(y))
+  })
+  latin <- iconv(paste0(txt, collapse = ""), "UTF-8", "latin1", toRaw = TRUE)[[1]]
+  both_orders(expect_identical(read_fast(latin, encoding = "latin1")$x, x))
+  js <- paste0('{"x":', ifelse(is.na(x), "null", paste0('"', x, '"')), "}\n")
+  both_orders(expect_identical(rf(js)$x, x))
+})
+
+test_that("schema and arguments", {
+  s <- read_fast_schema(csv("a|b\n1|x\n2.5|y\n"))
+  expect_identical(s$type, c("double", "character"))
+  expect_identical(attr(s, "delim"), "|")
+  expect_identical(attr(s, "rows"), 2)
+  expect_error(rf("a", delim = ",,"), "single")
+  expect_error(rf("a", threads = "x"), "threads")
+  expect_error(read_fast(1), "file")
+  expect_s3_class(rf("a\n1\n", tibble = TRUE), "tbl_df")
+})

@@ -1,0 +1,335 @@
+#' Read a text file into a data frame
+#'
+#' `read_fast()` reads delimited text (CSV, TSV and similar), JSON, newline
+#' delimited JSON and plain lines. It works out the format, delimiter, header and
+#' column types by itself. The other functions fix the format and are otherwise
+#' the same.
+#'
+#' @section Types:
+#' Columns become logical, integer, double, `Date` (`2024-01-31`), `POSIXct` in
+#' UTC (`2024-01-31 12:30:00`, also with `T`, fractions, `Z` or an offset) or
+#' character. Types are guessed from a sample spread over the whole file, and every
+#' value is checked while reading. If a later value does not fit, only that column
+#' is read again with a wider type, so a guess never costs you data.
+#'
+#' Numbers with leading zeros, such as `00712`, are kept as text because they are
+#' nearly always identifiers.
+#'
+#' @section Missing values:
+#' An empty field is missing, and so is anything in `na`. In text columns a quoted
+#' field is always kept as it is, so `""` is an empty string and `"NA"` is the text
+#' NA.
+#'
+#' @section Lazy strings:
+#' R stores every distinct string as a separate object, and creating those objects
+#' can only be done by one thread. For columns where most values differ this takes
+#' far longer than reading the file. With `lazy = TRUE` such columns keep the text
+#' in compact form and create the R strings when something first uses them. They
+#' behave like any other character vector. With `lazy = FALSE` all strings are
+#' created up front.
+#'
+#' @section JSON:
+#' Every object becomes a row and every key a column. Accepted are one object per
+#' line, an array of objects, and objects written one after another. Keys that a
+#' record lacks are missing. Nested arrays and objects are kept as JSON text. The
+#' arguments `na`, `delim`, `quote`, `dec`, `header`, `skip`, `comment`, `fill` and
+#' `trim` have no effect on JSON.
+#'
+#' @section Several files:
+#' `file` can be a vector of paths and URLs. Their rows come one after another in a
+#' single data frame, in the order given. The files are read at the same time: a
+#' thread takes a small file whole, while large files are divided among threads.
+#'
+#' The first file that is not empty decides about delimiter, header and column
+#' names. The others must have the same columns, though a header may list them in a
+#' different order. JSON records may differ in their keys. `skip` and `comment`
+#' apply to every file, and `n_max` to the total.
+#'
+#' @param file Paths or URLs (`http`, `https`, `ftp` or `file`) of one or more
+#'   files, a raw vector with the contents, or a connection. Files compressed with gzip, bzip2,
+#'   xz or zstd (where R supports it), and zip files holding a single file, are
+#'   decompressed to a temporary file first.
+#' @param format One of `"auto"`, `"delim"`, `"json"`, `"ndjson"` or `"lines"`.
+#' @param delim Field delimiter, a single character. `NULL` detects it.
+#' @param header Whether the first row has column names. `NA` detects it.
+#' @param col_types Column types that should not be guessed: a character vector
+#'   with `"logical"`, `"integer"`, `"double"`, `"integer64"`, `"character"`,
+#'   `"date"`, `"datetime"`, `"skip"` or `"guess"`. Name the entries to set only
+#'   some columns, as in `c(zip = "character")`. A single unnamed value applies to
+#'   all columns. Values that do not fit a given type become `NA` with a warning.
+#' @param col_select Names of the columns to read, in the order wanted. Other
+#'   columns are not parsed, which saves time and memory.
+#' @param na Strings that mean missing. Include `""` to treat empty fields as
+#'   missing, which is the default.
+#' @param quote Quote character, or `""` for none.
+#' @param dec Decimal mark. `NULL` detects a decimal comma when the delimiter is
+#'   not a comma.
+#' @param skip Number of lines to skip at the top.
+#' @param comment Lines at the top that start with this string are skipped.
+#' @param n_max Maximum number of rows.
+#' @param fill If `TRUE`, rows with too few fields are padded with missing
+#'   values. If `FALSE` they are an error.
+#' @param trim Remove spaces around unquoted fields?
+#' @param lazy Delay creating R strings for columns with mostly distinct values?
+#' @param bigint What to do with whole numbers that do not fit an R integer:
+#'   `"double"` (exact up to 2^53, with a warning beyond), `"integer64"` (needs the
+#'   bit64 package to be useful) or `"character"` (columns with numbers above 2^53
+#'   become text).
+#' @param encoding `"UTF-8"` or `"latin1"`.
+#' @param threads Number of threads. The default is the option `readfast.threads`,
+#'   or else the number of processors available.
+#' @param tibble Add the tibble class? Default is the option `readfast.tibble`.
+#' @param file_col Name for an extra first column with the path or URL that each row
+#'   came from, as given in `file`. The default `NULL` adds no such column.
+#' @param ... Passed on to `read_fast()`.
+#'
+#' @return A data frame.
+#' @export
+#' @examples
+#' f <- tempfile(fileext = ".csv")
+#' write.csv(mtcars, f)
+#' head(read_fast(f))
+#' read_fast(f, col_select = c("mpg", "cyl"), n_max = 3)
+#'
+#' read_fast(charToRaw('{"a": 1, "b": "x"}\n{"a": 2.5}'))
+#'
+#' g <- tempfile(fileext = ".csv")
+#' write.csv(mtcars[1:2, ], g)
+#' read_fast(c(f, g), file_col = "source", n_max = 34)[31:34, 1:4]
+read_fast <- function(file, format = c("auto", "delim", "json", "ndjson", "lines"),
+                      delim = NULL, header = NA, col_types = NULL, col_select = NULL,
+                      na = c("", "NA"), quote = "\"", dec = NULL, skip = 0, comment = "",
+                      n_max = Inf, fill = FALSE, trim = TRUE, lazy = TRUE,
+                      bigint = c("double", "integer64", "character"),
+                      encoding = c("UTF-8", "latin1"),
+                      threads = getOption("readfast.threads"),
+                      tibble = getOption("readfast.tibble", FALSE), file_col = NULL) {
+  # match.arg() is slow enough to matter for tiny files.
+  format <- if (missing(format)) "auto" else match.arg(format)
+  bigint <- if (missing(bigint)) "double" else match.arg(bigint)
+  encoding <- if (missing(encoding)) "UTF-8" else match.arg(encoding)
+  opts <- make_opts(format, delim, header, col_types, col_select, na, quote, dec,
+                    skip, comment, n_max, fill, trim, lazy, bigint, encoding, threads)
+  if (!is.null(file_col)) {
+    if (!is.character(file_col) || length(file_col) != 1L || is.na(file_col) || !nzchar(file_col))
+      stop("`file_col` must be a column name, or NULL.", call. = FALSE)
+    if (!is.character(file)) stop("`file_col` needs `file` to be paths or URLs.", call. = FALSE)
+  }
+  src <- as_sources(file)
+  if (length(src$temp)) on.exit(unlink(src$temp), add = TRUE)
+  res <- .Call(C_rf_read, src$data, opts, FALSE)
+  for (w in res[[3L]]) warning(w, call. = FALSE)
+  out <- res[[1L]]
+  if (!is.null(col_select)) out <- out[match(col_select, names(out))]
+  if (!is.null(file_col)) {
+    if (file_col %in% names(out))
+      stop("The data already has a column called \"", file_col, "\". Choose another name for `file_col`.", call. = FALSE)
+    from <- list(rep.int(file, res[[4L]]))
+    names(from) <- file_col
+    out <- c(from, out)
+  }
+  attr(out, "row.names") <- .set_row_names(res[[2L]])
+  class(out) <- c(if (isTRUE(tibble)) c("tbl_df", "tbl"), "data.frame")
+  out
+}
+
+#' @rdname read_fast
+#' @export
+read_fast_csv <- function(file, ...) read_fast(file, format = "delim", delim = ",", ...)
+
+#' @rdname read_fast
+#' @export
+read_fast_tsv <- function(file, ...) read_fast(file, format = "delim", delim = "\t", ...)
+
+#' @rdname read_fast
+#' @export
+read_fast_json <- function(file, ...) read_fast(file, format = "json", ...)
+
+#' @rdname read_fast
+#' @export
+read_fast_lines <- function(file, ...) {
+  if ("file_col" %in% names(list(...)))
+    stop("read_fast_lines() returns a vector. For a file column use read_fast(format = \"lines\").", call. = FALSE)
+  x <- read_fast(file, format = "lines", ...)
+  if (length(x)) x[[1L]] else character()   # an empty file has no columns
+}
+
+#' What would `read_fast()` make of a file?
+#'
+#' Reports the detected format and columns without reading the values. Rows are
+#' counted, types come from a sample and could still widen in the full read.
+#'
+#' @inheritParams read_fast
+#' @param ... Other arguments of [read_fast()], such as `skip` or `quote`.
+#' @return A data frame with a row per column (`name`, `type`) and the attributes
+#'   `format`, `delim` and `rows`.
+#' @export
+#' @examples
+#' f <- tempfile(fileext = ".csv")
+#' write.csv(iris, f, row.names = FALSE)
+#' read_fast_schema(f)
+read_fast_schema <- function(file, ...) {
+  args <- list(...)
+  known <- setdiff(names(formals(read_fast)), c("file", "tibble", "file_col"))
+  bad <- setdiff(names(args), known)
+  if (length(bad)) stop("Unknown argument: ", bad[1L], call. = FALSE)
+  o <- lapply(formals(read_fast)[known], eval)
+  o[c("format", "bigint", "encoding")] <- lapply(o[c("format", "bigint", "encoding")], `[`, 1L)
+  o[names(args)] <- args
+  src <- as_sources(file)
+  on.exit(unlink(src$temp), add = TRUE)
+  r <- .Call(C_rf_read, src$data, do.call(make_opts, unname(o[known])), TRUE)
+  structure(data.frame(name = r[[1L]], type = r[[2L]]), rows = r[[3L]], format = r[[4L]],
+            delim = if (r[[4L]] == "delim") r[[5L]])
+}
+
+type_codes <- c(guess = 0L, logical = 1L, integer = 2L, integer64 = 3L, double = 4L,
+                numeric = 4L, date = 5L, Date = 5L, datetime = 6L, POSIXct = 6L,
+                character = 7L, skip = 8L)
+
+make_opts <- function(format, delim, header, col_types, col_select, na, quote, dec, skip,
+                      comment, n_max, fill, trim, lazy, bigint, encoding, threads) {
+  one_char <- function(x, name) {
+    if (!is.character(x) || length(x) != 1L || is.na(x) || nchar(x, "bytes") != 1L)
+      stop(sprintf("`%s` must be a single-byte character.", name), call. = FALSE)
+  }
+  flag <- function(x, name, na_ok = FALSE) {
+    if (!is.logical(x) || length(x) != 1L || (is.na(x) && !na_ok))
+      stop(sprintf("`%s` must be TRUE or FALSE.", name), call. = FALSE)
+  }
+  number <- function(x, name) {
+    if (!is.numeric(x) || length(x) != 1L || is.na(x) || x < 0)
+      stop(sprintf("`%s` must be a number of at least 0.", name), call. = FALSE)
+  }
+  if (!is.null(delim)) one_char(delim, "delim")
+  if (!is.null(dec)) one_char(dec, "dec")
+  if (!identical(quote, "")) one_char(quote, "quote")
+  if (!is.null(delim) && delim %in% c(quote, dec, "\n", "\r"))
+    stop("`delim` must differ from `quote`, `dec` and line breaks.", call. = FALSE)
+  if (!is.character(comment) || length(comment) != 1L || is.na(comment))
+    stop("`comment` must be a string.", call. = FALSE)
+  flag(header, "header", TRUE)
+  flag(fill, "fill")
+  flag(trim, "trim")
+  flag(lazy, "lazy")
+  number(skip, "skip")
+  number(n_max, "n_max")
+  na <- as.character(na)
+  if (is.null(threads)) threads <- .Call(C_rf_cores)
+  number(threads, "threads")
+  types <- integer()
+  if (length(col_types)) {
+    types <- type_codes[as.character(col_types)]
+    if (anyNA(types))
+      stop("Unknown column type: ", col_types[is.na(types)][[1L]], ". Use one of ",
+           toString(names(type_codes)), ".", call. = FALSE)
+    types <- unname(types)
+    if (any(types == 3L)) bigint <- "integer64"
+  }
+  type_names <- names(col_types)
+  if (!is.null(type_names) && any(type_names == ""))
+    stop("Either all or none of `col_types` must be named.", call. = FALSE)
+  if (!is.null(col_select) && (!is.character(col_select) || anyNA(col_select) || !length(col_select)))
+    stop("`col_select` must be a vector of column names.", call. = FALSE)
+  list(
+    format = match(format, c("auto", "delim", "json", "ndjson", "lines")) - 1L,
+    delim = as.character(delim), header = header, types = types,
+    type_names = as.character(type_names), select = enc2utf8(as.character(col_select)),
+    na = enc2utf8(na[!is.na(na)]), empty_na = "" %in% na, quote = quote,
+    dec = as.character(dec), skip = as.double(skip), comment = comment,
+    n_max = min(as.double(n_max), 2^53), fill = fill, trim = trim, lazy = lazy,
+    bigint = match(bigint, c("double", "integer64", "character")) - 1L,
+    latin1 = encoding == "latin1", threads = max(1L, as.integer(threads)),
+    chunk = as.integer(getOption("readfast.chunk", 131072L)) %/% 64L * 64L
+  )
+}
+
+# Returns the paths or raw vector to read, and temporary files to delete afterwards.
+as_sources <- function(file) {
+  if (!is.character(file) || length(file) < 2L) return(as_source(file))
+  if (anyNA(file)) stop("`file` must not contain missing values.", call. = FALSE)
+  path <- path.expand(file)
+  temp <- character()
+  done <- FALSE
+  on.exit(if (!done) unlink(temp, recursive = TRUE))
+  kind <- .Call(C_rf_kind, path)
+  for (i in which(is.na(kind) | kind != 1L)) {
+    x <- as_source(file[[i]])
+    path[i] <- x$data
+    temp <- c(temp, x$temp)
+  }
+  done <- TRUE
+  path <- enc2native(path)
+  names(path) <- file
+  list(data = path, temp = temp)
+}
+
+as_source <- function(file) {
+  if (is.raw(file)) return(list(data = file, temp = character()))
+  temp <- character()
+  new_temp <- function() {
+    f <- tempfile("readfast-")
+    temp <<- c(temp, f)
+    f
+  }
+  done <- FALSE
+  on.exit(if (!done) unlink(temp, recursive = TRUE))
+  if (inherits(file, "connection")) {
+    path <- copy_connection(file, new_temp())
+  } else {
+    if (!is.character(file) || length(file) != 1L || is.na(file))
+      stop("`file` must be paths or URLs, a connection or a raw vector.", call. = FALSE)
+    if (grepl("://", file, fixed = TRUE) && grepl("^(https?|ftps?|file)://", file)) {
+      path <- new_temp()
+      old <- options(timeout = max(3600, getOption("timeout")))   # large files take a while
+      on.exit(options(old), add = TRUE)
+      if (utils::download.file(file, path, mode = "wb", quiet = TRUE) != 0L)
+        stop("Download failed: ", file, call. = FALSE)
+    } else {
+      path <- path.expand(file)
+    }
+  }
+  kind <- .Call(C_rf_kind, path)
+  if (is.na(kind)) stop("File does not exist: ", file, call. = FALSE)
+  if (kind == 0L && !inherits(file, "connection")) {
+    con <- file(path, "rb", raw = TRUE)   # empty, or a pipe such as /dev/stdin
+    path <- copy_connection(con, new_temp())
+    close(con)
+    kind <- .Call(C_rf_kind, path)
+  }
+  if (kind == 3L) {
+    inside <- utils::unzip(path, list = TRUE)$Name
+    if (length(inside) != 1L)
+      stop("The zip file must contain exactly one file, not ", length(inside), ".", call. = FALSE)
+    dir <- new_temp()
+    path <- utils::unzip(path, exdir = dir)
+  } else if (kind == 2L) {
+    con <- gzfile(path, "rb")
+    on.exit(close(con), add = TRUE)
+    path <- copy_connection(con, new_temp())
+  }
+  done <- TRUE
+  list(data = enc2native(path), temp = temp)
+}
+
+copy_connection <- function(con, path) {
+  if (!isOpen(con)) {
+    open(con, "rb")
+    on.exit(close(con), add = TRUE)
+  }
+  out <- file(path, "wb")
+  on.exit(close(out), add = TRUE)
+  text <- summary(con)$text == "text" && !inherits(con, "gzfile")
+  repeat {
+    if (text) {
+      x <- readLines(con, 65536L, warn = FALSE)
+      if (!length(x)) break
+      writeLines(x, out, useBytes = TRUE)
+    } else {
+      x <- readBin(con, "raw", 4194304L)
+      if (!length(x)) break
+      writeBin(x, out)
+    }
+  }
+  path
+}
