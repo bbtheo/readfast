@@ -207,7 +207,9 @@ test_that("results match base R on random files", {
     d$i[sample(n, n %/% 10)] <- NA
     d$s[!nzchar(d$s)] <- "z"
     f <- tempfile()
-    write.csv(d, f, row.names = FALSE, eol = sample(c("\n", "\r\n"), 1), fileEncoding = "UTF-8")
+    con <- file(f, "wb")   # in text mode, Windows would write each \n as \r\n, in quotes too
+    write.csv(d, con, row.names = FALSE, eol = sample(c("\n", "\r\n"), 1))
+    close(con)
     for (chunk in c(64L, 4096L)) for (s in c(TRUE, FALSE)) {
       simd(s)
       options(readfast.chunk = chunk)
