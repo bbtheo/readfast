@@ -158,8 +158,7 @@ struct Scan {
 }
 
 static void scan(const char* p, size_t len, bool in_string, bool esc, Scan* o) {
-  static thread_local std::vector<Level> lv;
-  lv.assign((size_t)LEVELS * 2, Level{0, 0, 0});
+  Level lv[(size_t)LEVELS * 2] = {};
   int depth = 0, lo = LEVELS, hi = -LEVELS;
   uint64_t in = in_string ? ~(uint64_t)0 : 0, carry = esc, m[32][4];
   for (size_t b = 0; b < len; b += sizeof m / 4 / 8 * 64) {
@@ -193,7 +192,7 @@ static void scan(const char* p, size_t len, bool in_string, bool esc, Scan* o) {
   o->delta = depth;
   o->lo = lo;
   o->level.clear();
-  if (lo <= hi) o->level.assign(lv.begin() + lo + LEVELS, lv.begin() + hi + LEVELS + 1);
+  if (lo <= hi) o->level.assign(lv + lo + LEVELS, lv + hi + LEVELS + 1);
 }
 
 // Whether the chunk probably starts inside a string, judged by what surrounds its first quote.
