@@ -4,3 +4,4 @@
 ^README\.md$
 ^\.Rproj\.user$
 ^.*\.Rproj$
+^\.github$
