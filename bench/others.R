@@ -1,6 +1,7 @@
 # Like one.R, for other readers on CRAN. Also times the first use of every value, because
 # several of them put off part of the work until then.
-# Usage: Rscript others.R READER FILE THREADS
+# Usage: Rscript others.R READER FILE THREADS [types]
+# With `types` the line ends with the class of the first column.
 if (nzchar(Sys.getenv("BENCH_LIB"))) .libPaths(c(Sys.getenv("BENCH_LIB"), .libPaths()))
 a <- commandArgs(TRUE); r <- a[1]; f <- a[2]; th <- as.integer(a[3])
 suppressMessages(suppressWarnings(library(sub("[_ ].*", "", r), character.only = TRUE)))
@@ -27,4 +28,5 @@ read <- switch(r,
 invisible(gc()); b <- peak(); t <- system.time(d <- read())[[3]]; m <- peak() - b
 # first use of every value in every column
 u <- system.time(for (n in names(d)) { x <- d[[n]]; if (is.character(x)) sum(nchar(x, "bytes"), na.rm = TRUE) else sum(as.numeric(x), na.rm = TRUE) })[[3]]
-cat(sprintf('"%s","%s",%d,%.3f,%.3f,%.0f,%.0f,%d,%d\n', r, basename(f), th, t, u, m, peak() - b, nrow(d), ncol(d)))
+cat(sprintf('"%s","%s",%d,%.3f,%.3f,%.0f,%.0f,%d,%d%s\n', r, basename(f), th, t, u, m, peak() - b, nrow(d), ncol(d),
+            if (length(a) > 3) sprintf(',"%s"', class(d[[1]])[1]) else ""))

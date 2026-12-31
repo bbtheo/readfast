@@ -96,6 +96,27 @@ Versions: arrow 26.0.1.1, basetable 1.4.6, glazelite 0.3.0, iotools 0.4-0.1, Rcp
 column types up front and were not timed. The scripts are `bench/others.R` and
 `bench/others.sh`.
 
+## Dates and unix times
+
+Seconds to read 5 million rows with three columns of one kind and use every value once. Same
+machine, 6 threads, median of three runs. The files have 165 to 405 MB.
+
+| Written as | readfast | data.table | arrow | vroom | readr | duckdb |
+|---|---:|---:|---:|---:|---:|---:|
+| `2024-01-31` | 0.13 s | 0.16 s | 0.28 s | 0.78 s | 0.82 s | 1.13 s |
+| `2024-01-31 12:30:00` | 0.15 s | 0.25 s | 0.38 s | 0.97 s | 1.05 s | 1.81 s |
+| `2024-01-31 12:30:00.123456` | 0.17 s | 0.29 s | 0.44 s | 1.16 s | 1.22 s | 2.08 s |
+| `2024-01-31T12:30:00.123Z` | 0.16 s | 0.26 s | 0.38 s | 1.16 s | 1.21 s | 1.99 s |
+| `2024-01-31T12:30:00+02:00` | 0.16 s | 0.27 s | 0.38 s | 1.07 s | 1.10 s | 2.11 s |
+| `1706704200` | 0.12 s | 0.13 s | 0.26 s | 1.31 s | 0.62 s | 0.95 s |
+| `1706704200123` | 0.10 s | 0.19 s | 0.32 s | 1.38 s | 0.63 s | 1.05 s |
+| `1706704200.123456` | 0.10 s | 0.12 s | 0.21 s | 1.46 s | 0.67 s | 1.06 s |
+
+These are the readers that recognise dates. basetable, iotools and zucsv return them as text, so I left
+them out. Peak memory grew by 101 to 159 MB with readfast and by 216 to 502 MB with
+data.table, which comes closest in speed. All readers return unix times as numbers. The scripts are
+`bench/dates_gen.R` and `bench/dates.sh`, and the results are in `bench/dates.csv`.
+
 ## Small files
 
 Milliseconds per read of one small file with the columns of `mixed.csv`, and seconds to turn
@@ -153,6 +174,9 @@ together, so R collects garbage once instead of once per column. On `strings.csv
    sort the text by its place in that table, so that R fills it from front to back instead of
    jumping around in memory. This costs 8 bytes per string.
 
+With AVX2, numbers, dates and datetimes are parsed four rows at a time. Values that do not fit
+the common layouts go through slower code that gives the same result.
+
 The file is read through small buffers and is never held in memory, so peak memory is about
 the size of the result. AVX2 is used when the processor has it, SSE2 or NEON otherwise.
 
@@ -167,6 +191,8 @@ doubles with 15 digits, fread was off by the last bit in 254 of them and readfas
 - URLs are downloaded in full before reading starts.
 - Nested JSON values are kept as JSON text.
 - Datetimes are read as UTC. Numbers with leading zeros stay text.
+- Unix times are read as numbers. `.POSIXct(x, "UTC")` turns seconds into datetimes. Divide
+  milliseconds by 1000 first.
 - A result can have at most 2^31 - 1 rows, as R data frames do.
 
 ## Development
