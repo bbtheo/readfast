@@ -33,6 +33,7 @@ struct Collect : Consumer {
 };
 
 typedef std::vector<std::string> Texts;
+static const char* sentinel = nullptr;   // a second string that means missing
 
 static std::string run(const Texts& texts, size_t chunk, bool simd, int threads, int force) {
   K = &kernels_base;
@@ -47,7 +48,8 @@ static std::string run(const Texts& texts, size_t chunk, bool simd, int threads,
   try {
     for (const std::string& s : copy) { e.files.emplace_back(); e.files.back().mem = s.data(); e.files.back().size = s.size(); }
     e.opt.chunk = chunk; e.opt.threads = threads;
-    e.d.na.n = 1; e.d.na.s[0] = "NA"; e.d.na.len[0] = 2; e.d.na.lenmask = 4;
+    e.d.na.add("NA");
+    if (sentinel) e.d.na.add(sentinel);
     e.opt.fill = force & 1;
     if (force & 2) { e.opt.delim_auto = false; e.opt.header = 1; }
     if (force & 4) e.d.trim = false;
@@ -120,23 +122,30 @@ int main(int argc, char** argv) {
   std::mt19937 g((unsigned)(argc > 2 ? atoi(argv[2]) : 1));
   auto pick = [&](int n) { return (int)(g() % (unsigned)n); };
   static const char* bits[] = {"1", "-2", "33.5", "007", "NA", "", "\"", "\"\"", ",", "\n", "\r\n", " ", "a", "bc", "TRUE", "2024-01-31", "1e5",
-                               "12345678901", "0.1234567890123456789", ";", "\t", "x y", "2024-01-31 10:00:00", "9999999999999999", "-", ".", "\\"};
-  static const char* js[] = {"1", "-2.5", "null", "true", "\"x\"", "\"a\\\"b\"", "\"\\\\\"", "[1,{\"q\":\"]\"}]", "{\"z\":{}}", "\"2024-01-31\"", "\"\\u00e9\"", "12345678901", "{", "\"", "]"};
+                               "12345678901", "0.1234567890123456789", ";", "\t", "x y", "2024-01-31 10:00:00", "9999999999999999", "-", ".", "\\",
+                               "1706704200", "1706704200123", "1706704200.123456", "-1", "2147483648", "2024-02-29T23:59:60.5Z", "2023-02-29",
+                               "2024-01-31T10:00:00+02:00", "2024-01-31 10:00", "2024-01-31 10:00:00.123456789", "1900-01-01"};
+  const int nbits = (int)(sizeof bits / sizeof *bits);
+  static const char* js[] = {"1", "-2.5", "null", "true", "\"x\"", "\"a\\\"b\"", "\"\\\\\"", "[1,{\"q\":\"]\"}]", "{\"z\":{}}", "\"2024-01-31\"", "\"2024-01-31T10:00:00.25Z\"", "1706704200123", "\"\\u00e9\"", "12345678901", "{", "\"", "]"};
   long n = 0, errors = 0;
   auto t0 = std::chrono::steady_clock::now();
   while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < secs) {
     std::string s;
     int kind = pick(4);
-    if (kind == 0) for (int i = pick(80); i >= 0; i--) s += bits[pick(27)];
+    sentinel = pick(4) ? nullptr : bits[(const int[]){0, 15, 22, 27, 30, 37}[pick(6)]];
+    if (kind == 0) for (int i = pick(80); i >= 0; i--) s += bits[pick(nbits)];
     else if (kind == 1) {        // mostly valid CSV
       int nc = 1 + pick(5), nr = pick(40);
       const char* eol = pick(2) ? "\n" : "\r\n";
+      const char* usual[5];        // most columns have mostly one kind of value
+      for (const char*& u : usual) u = pick(4) ? bits[pick(nbits)] : nullptr;
       for (int r = 0; r <= nr; r++) {
         for (int c = 0; c < nc; c++) {
           if (c) s += ",";
           if (!r) s += (char)('a' + c);
-          else if (pick(4) == 0) { s += '"'; for (int i = pick(6); i > 0; i--) { const char* b = bits[pick(27)]; if (*b != '"') s += b; else s += "\"\""; } s += '"'; }
-          else { const char* b = bits[pick(27)]; if (!strpbrk(b, "\",\r\n")) s += b; }
+          else if (usual[c] && c == 4 && pick(12)) { if (!strpbrk(usual[c], "\",\r\n")) s += "\"" + std::string(usual[c]) + "\""; }
+          else if (pick(usual[c] ? 40 : 4) == 0) { s += '"'; for (int i = pick(6); i > 0; i--) { const char* b = bits[pick(nbits)]; if (*b != '"') s += b; else s += "\"\""; } s += '"'; }
+          else { const char* b = usual[c] && pick(12) ? usual[c] : bits[pick(nbits)]; if (!strpbrk(b, "\",\r\n")) s += b; }
         }
         if (r < nr || pick(2)) s += eol;
         if (pick(20) == 0) s += eol;
@@ -147,7 +156,7 @@ int main(int argc, char** argv) {
       for (int r = 0, nr = pick(30); r < nr; r++) {
         if (r && arr) s += ",";
         s += "{";
-        for (int c = 0, k = 0; c < 5; c++) if (pick(4)) { if (k++) s += ","; s += format("\"k%d\":%s", c, js[pick(pick(30) ? 12 : 15)]); }
+        for (int c = 0, k = 0; c < 5; c++) if (pick(4)) { if (k++) s += ","; s += format("\"k%d\":%s", c, js[pick(pick(30) ? 14 : 17)]); }
         s += "}";
         s += pick(4) ? "\n" : arr ? " " : "\n\n";
       }
@@ -193,7 +202,7 @@ int main(int argc, char** argv) {
         for (int r = pick(12); r > 0; r--) {
           std::vector<std::string> cell;
           for (int c = 0; c < nc; c++) {
-            const char* x = bits[pick(27)];
+            const char* x = bits[pick(nbits)];
             if (quoted && pick(3) == 0) cell.push_back(*x == '"' ? "\"\"\"\"" : "\"" + std::string(x) + "\"");
             else cell.push_back(strpbrk(x, "\",\r\n") ? "" : x);
           }
@@ -212,7 +221,7 @@ int main(int argc, char** argv) {
         std::string t = arr ? "[" : "";
         for (int r = 0, nr = pick(8); r < nr; r++) {
           std::string x = "{\"k0\":1";
-          for (int c = 1; c < 5; c++) if (!one.size() || pick(4)) x += format(",\"k%d\":%s", c, js[pick(12)]);
+          for (int c = 1; c < 5; c++) if (!one.size() || pick(4)) x += format(",\"k%d\":%s", c, js[pick(14)]);
           x += "}";
           one += x + "\n";
           t += (r && arr ? "," : "") + x + (pick(4) || !arr ? "\n" : " ");

@@ -7,5 +7,6 @@
 #define RF_NS base
 #include "kernels.h"
 namespace rf {
-const Kernels kernels_base = {"baseline", base::count, base::index, base::ints, base::dbls, base::marks};
+const Kernels kernels_base = {"baseline", base::count, base::index, base::ints, base::dbls,
+                              base::i64s, base::times, base::marks};
 }

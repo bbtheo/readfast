@@ -245,8 +245,7 @@ void Engine::detect_first(Worker& worker, uint32_t file) {
     d.delim = d.eol;
     d.trim = false;
     d.empty_na = false;
-    d.na.n = 0;
-    d.na.lenmask = 0;
+    d.na = NaSet();
     return;
   }
   opt.format = F_DELIM;
@@ -625,20 +624,22 @@ size_t Engine::typed(Type t, const Fields& f, size_t j, size_t from, bool lz, vo
       return from + K->ints(f.buf, ix, stride, n - from, cr, d, lz, (int32_t*)dest + from);
     case T_DBL:
       return from + K->dbls(f.buf, ix, stride, n - from, cr, d, lz, (double*)dest + from);
-    case T_I64:
-      for (; r < n; r++, ix += stride) {
-        FIELD(ix)
-        int64_t v;
-        if (slow_i64(s, e, d, lz, &v)) return r;
-        if (opt.big == BIG_INT64) { memcpy((char*)dest + 8 * r, &v, 8); continue; }
-        if (v == INT64_MIN) { ((double*)dest)[r] = NA.d; continue; }
-        if (v > (int64_t)MAX_EXACT || v < -(int64_t)MAX_EXACT) {
+    case T_I64: {
+      int64_t* v = (int64_t*)dest;   // written as integers, then turned into doubles in place
+      const size_t end = from + K->i64s(f.buf, ix, stride, n - from, cr, d, lz, v + from);
+      if (opt.big == BIG_INT64) return end;
+      for (; r < end; r++) {
+        int64_t x;
+        memcpy(&x, v + r, 8);
+        double y = x == INT64_MIN ? NA.d : (double)x;
+        if (x != INT64_MIN && (x > (int64_t)MAX_EXACT || x < -(int64_t)MAX_EXACT)) {
           if (opt.big == BIG_CHAR) return r;
           if (col && !col->inexact) col->inexact = true;
         }
-        ((double*)dest)[r] = (double)v;
+        memcpy(v + r, &y, 8);
       }
-      return n;
+      return end;
+    }
     case T_BOOL:
       for (; r < n; r++, ix += stride) {
         FIELD(ix)
@@ -650,15 +651,7 @@ size_t Engine::typed(Type t, const Fields& f, size_t j, size_t from, bool lz, vo
       return n;
     case T_DATE:
     case T_DTTM:
-      for (; r < n; r++, ix += stride) {
-        FIELD(ix)
-        double* o = (double*)dest + r;
-        auto get = t == T_DATE ? parse_date : parse_dttm;
-        if (get(s, e, o)) continue;
-        if (missing(s, e, d)) *o = NA.d;
-        else if (!get(s, e, o)) return r;
-      }
-      return n;
+      return from + K->times(f.buf, ix, stride, n - from, cr, d, t == T_DTTM, (double*)dest + from);
     default:   // T_NA
       for (; r < n; r++, ix += stride) {
         FIELD(ix)

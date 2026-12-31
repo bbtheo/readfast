@@ -499,7 +499,7 @@ void Engine::read_json(Worker& w, const Chunk& c, ChunkOut* o) {
         return text && s.forced && parse_bool(v.s, v.e, di);
       case T_I64: {
         int64_t x;
-        if ((v.kind != J_NUM && !(text && s.forced)) || slow_i64(v.s, v.e, d, s.forced, &x)) return false;
+        if ((v.kind != J_NUM && !(text && s.forced)) || !K->i64s(buf, ix + 1, 1, 1, false, d, s.forced, &x)) return false;
         if (opt.big == BIG_INT64) { memcpy(dd, &x, 8); return true; }
         if (x > (int64_t)MAX_EXACT || x < -(int64_t)MAX_EXACT) {
           if (opt.big == BIG_CHAR) return false;

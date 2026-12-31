@@ -69,6 +69,80 @@ test_that("impossible dates stay text", {
   expect_identical(format(t, "%Y-%m-%d %H:%M:%S"), c("2024-06-01 10:00:00", "2024-06-01 12:00:00", "2024-06-01 00:00:00", "2024-06-01 17:30:00"))
 })
 
+test_that("datetimes are exact in every layout", {
+  set.seed(7)
+  sec <- c(0, -1, 951782400, 951868799, 4107542400, round(runif(60, -3e10, 2.5e11)))   # years 1019 to 9892
+  p <- as.POSIXct(sec, origin = "1970-01-01", tz = "UTC")
+  day <- format(p, "%Y-%m-%d")
+  clock <- format(p, "%H:%M:%S")
+  read <- function(x, eol = "\n") as.numeric(rf(c("k,x", eol, paste0("k,", x, eol)))$x)
+  everywhere({
+    offset <- c("Z" = 0, "+00:00" = 0, "+02:00" = 7200, "-05:30" = -19800, "+0100" = 3600, "-03" = -10800)
+    expect_identical(read(paste(day, clock)), sec)
+    for (z in names(offset)) expect_identical(read(paste0(day, "T", clock, z)), sec - offset[[z]], info = z)
+    for (k in c(1:9, 12)) {
+      f <- formatC(floor(runif(length(sec), 0, 10^k)), width = k, flag = "0", format = "f", digits = 0)
+      want <- sec + as.numeric(f) / 10^k
+      expect_identical(read(paste0(day, " ", clock, ".", f)), want, info = k)
+      expect_identical(read(paste0(day, "T", clock, ".", f, "Z"), "\r\n"), want, info = k)
+      expect_identical(read(paste0(day, "T", clock, ".", f, "+01:00")), sec - 3600 + as.numeric(f) / 10^k, info = k)
+    }
+    expect_identical(read(paste(day, substr(clock, 1, 5))), sec - as.numeric(substr(clock, 7, 8)))
+    # Quotes and missing values, and rows of different length.
+    x <- paste(day, clock)
+    x[c(3, 17, 18, 40)] <- c("", "NA", "NA", "")
+    want <- replace(sec, c(3, 17, 18, 40), NA)
+    expect_identical(read(x), want)
+    expect_identical(read(paste0("\"", x, "\"")), want)
+    x[seq(2, 60, 7)] <- paste0(x[seq(2, 60, 7)], ".5Z")
+    want[seq(2, 60, 7)] <- want[seq(2, 60, 7)] + 0.5
+    x[which(is.na(want))] <- ""
+    expect_identical(read(x), want)
+    d <- rf(c("k,x\n", paste0("k,\"", day, "\"\n")))$x
+    expect_identical(d, as.Date(day))
+  })
+})
+
+test_that("impossible datetimes stay text", {
+  ok <- "2024-06-01 12:00:00"
+  for (bad in c("2024-06-01 24:00:00", "2024-06-01 12:60:00", "2024-06-01 12:00:61", "2024-06-31 12:00:00", "2024-06-01x12:00:00",
+                "2024-06-01 12:00:00.", "2024-06-01 12:00:00.5x", "2024-06-01 12:00:00ZZ", "2024-06-01 12:00:00+16:00", "2024-06-01 12:00:00+01:60",
+                "2024-06-01 12:00:0", "2024-06-01 12-00-00", "2024-06-01 12:00:00 ab", "2024-06-01 12:00:00.1Z2"))
+    everywhere(expect_identical(rf(c("k,x\n", paste0("k,", c(rep(ok, 6), bad, ok), "\n")))$x, c(rep(ok, 6), bad, ok), info = bad))
+})
+
+test_that("unix times in seconds, milliseconds, microseconds and with decimals", {
+  set.seed(8)
+  sec <- c(1000000000, 2147483647, floor(runif(60, 1e9, 2.1e9)))
+  frac <- sprintf("%06d", sample.int(1e6, length(sec)) - 1L)
+  everywhere({
+    x <- as.integer(sec)
+    x[c(5, 30)] <- NA
+    for (na in c("", "NA")) expect_identical(rf(c("k,x\n", paste0("k,", ifelse(is.na(x), na, sprintf("%.0f", sec)), "\n")))$x, x)
+    ms <- sec * 1000 + as.numeric(substr(frac, 1, 3))
+    expect_identical(rf(c("k,x\r\n", paste0("k,", sprintf("%.0f", c(ms, -ms, 0, 7)), "\r\n")))$x, c(ms, -ms, 0, 7))
+    us <- sec * 1e6 + as.numeric(frac)
+    expect_identical(rf(c("k,x\n", paste0("k,", sprintf("%.0f", c(us, NA)), "\n")))$x, c(us, NA))
+    expect_identical(rf(c("k,x\n", paste0("k,", sprintf("%.0f", sec), ".", frac, "\n")))$x, us / 1e6)
+    expect_identical(rf(c("k,x\n", paste0("k,", sprintf("%.0f", c(sec, 2147483648)), "\n")))$x, c(sec, 2147483648))
+    late <- c(sprintf("%.0f", ms), "0123456789012", sprintf("%.0f", ms))
+    expect_identical(rf(c("k,x\n", paste0("k,", late, "\n")))$x, late)
+  })
+})
+
+test_that("missing values that look like numbers or dates are missing in every row", {
+  everywhere({
+    for (v in list(c("-999", 1:9), c("0", 1:9 + 1700000000), c("-1", 1:9 + 1.7e12), c("0", 1:9 + 1700000000.25), c("-9.5", 1:9 / 4))) {
+      x <- rep(v, length.out = 47)
+      expect_identical(is.na(rf(c("k,x\n", paste0("k,", x, "\n")), na = v[1])$x), x == v[1], info = v[1])
+    }
+    for (v in list(c("1900-01-01", "2024-05-06"), c("9999-12-31 00:00:00", "2024-05-06 07:08:09"))) {
+      x <- rep(v[c(1, 2, 2, 2, 2, 2)], length.out = 47)
+      expect_identical(is.na(rf(c("k,x\n", paste0("k,", x, "\n")), na = v[1])$x), x == v[1], info = v[1])
+    }
+  })
+})
+
 test_that("a type that turns out too narrow late in the file loses nothing", {
   n <- 200000
   for (late in c("1.5", "3000000000", "oops", "2024-01-01")) {

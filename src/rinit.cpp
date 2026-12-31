@@ -476,10 +476,7 @@ static SEXP read_body(void* data) {
       if (!*p) continue;
       NaSet& z = e.d.na;
       if (z.n == 32) throw Error{"At most 32 values can be given in na."};
-      z.s[z.n] = p;
-      z.len[z.n] = (uint32_t)strlen(p);
-      if (z.len[z.n] < 64) z.lenmask |= (uint64_t)1 << z.len[z.n];
-      z.n++;
+      z.add(p);
     }
     for (R_xlen_t i = 0; i < XLENGTH(sel); i++) s.select.push_back(CHAR(STRING_ELT(sel, i)));
     for (R_xlen_t i = 0; i < XLENGTH(ty); i++) s.ttypes.push_back(INTEGER(ty)[i]);
