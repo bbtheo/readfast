@@ -83,6 +83,11 @@ double make_double(uint64_t m, int64_t q, bool neg, bool truncated,
 }
 
 static inline bool is_digit(char c) { return (unsigned char)(c - '0') < 10; }
+static inline bool two(const char* p, int* v) {
+  unsigned a = (unsigned char)(p[0] - '0'), b = (unsigned char)(p[1] - '0');
+  *v = (int)(a * 10 + b);
+  return a < 10 && b < 10;
+}
 
 static bool word(const char* s, size_t n, const char* w) {  // ASCII case-insensitive
   for (size_t i = 0; i < n; i++)
@@ -147,28 +152,27 @@ bool parse_num(const char* s, const char* e, char dec, Num* out) {
 }
 
 // ---- dates ----
-static const int CUM[2][13] = {{0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365},
-                               {0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335, 366}};
+// Eight characters at a time. x holds them xor'ed with a pattern such as "0000-00-", so that
+// digits become 0 to 9 and marks 0. slack has 0x76 where a digit belongs and 0x7f at a mark.
+static inline bool fits(uint64_t x, uint64_t slack) { return !(((x + slack) | x) & 0x8080808080808080ULL); }
+// Byte k of the result is the number written by digits k and k + 1.
+static inline uint64_t pairs(uint64_t x) { return x * 10 + (x >> 8); }
 
-static inline bool two(const char* p, int* v) {
-  unsigned a = (unsigned char)(p[0] - '0'), b = (unsigned char)(p[1] - '0');
-  *v = (int)(a * 10 + b);
-  return a < 10 && b < 10;
-}
-
-// YYYY-MM-DD at p (10 readable bytes) to days since 1970-01-01.
+// YYYY-MM-DD at p to days since 1970-01-01.
 static inline bool ymd(const char* p, int64_t* days) {
-  int c, y, m, d;
-  if (p[4] != '-' || p[7] != '-') return false;
-  const int ok = (int)two(p, &c) + (int)two(p + 2, &y) + (int)two(p + 5, &m) + (int)two(p + 8, &d);
-  if (ok != 4) return false;
-  y += c * 100;
-  if (m < 1 || m > 12) return false;
-  int leap = (y % 4 == 0) & ((y % 100 != 0) | (y % 400 == 0));
-  if (d < 1 || d > CUM[leap][m] - CUM[leap][m - 1]) return false;
-  int y1 = y - 1;  // whole years before this one
-  int64_t before = (int64_t)y1 * 365 + (y > 0 ? y1 / 4 - y1 / 100 + y1 / 400 : -1);
-  *days = before + CUM[leap][m - 1] + d - 1 - 719162;
+  static const int16_t before[13] = {0, 0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+  static const uint8_t length[13] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  const uint64_t x = load8(p) ^ load8("0000-00-");
+  const uint32_t a = (uint8_t)(p[8] - '0'), b = (uint8_t)(p[9] - '0');
+  if (!fits(x, 0x7f76767f76767676ULL) || a > 9 || b > 9) return false;
+  const uint64_t t = pairs(x);
+  const uint32_t c = t & 0xff, y = (t >> 16) & 0xff, m = (t >> 40) & 0xff, d = a * 10 + b;
+  if (m - 1 > 11) return false;
+  // 1 or 0, without comparisons for the reason given at same() in kernels.h.
+  const uint32_t leap = (((y | (c & ((y - 1) >> 8))) & 3) - 1) >> 31;
+  if (d - 1 >= length[m] + (leap & (((m ^ 2) - 1) >> 31))) return false;
+  // Whole centuries and years, as if this year had its leap day already in January.
+  *days = (int64_t)(c * 36524 + c / 4 + y * 365 + y / 4 + (uint32_t)before[m] + d) - (leap & ((m - 3) >> 31)) - 719528;
   return true;
 }
 
@@ -179,31 +183,30 @@ bool parse_date(const char* s, const char* e, double* out) {
   return true;
 }
 
-// YYYY-MM-DD, then optionally [T ]HH:MM[:SS[.fff]] and Z or +HH[:MM]. Seconds since epoch, UTC.
-bool parse_dttm(const char* s, const char* e, double* out) {
-  int64_t days;
-  if (e - s < 10 || !ymd(s, &days)) return false;
-  const char* p = s + 10;
-  int64_t sec = days * 86400;
-  if (p == e) { *out = (double)sec; return true; }
-  int h, m, x = 0;
-  if ((*p != 'T' && *p != ' ') || e - p < 6) return false;
-  if (!two(p + 1, &h) || p[3] != ':' || !two(p + 4, &m) || h > 23 || m > 59) return false;
-  p += 6;
+// What may follow the seconds: .fff, and Z or +HH[:MM]. Adds it to sec.
+static inline bool dttm_tail(const char* p, const char* e, bool frac_ok, int64_t sec, double* out) {
   double frac = 0;
-  if (p < e && *p == ':') {
-    if (e - p < 3 || !two(p + 1, &x) || x > 60) return false;
-    p += 3;
-    if (p < e && (*p == '.' || *p == ',')) {
-      uint64_t f = 0;
-      int n = 0;
-      const char* p0 = ++p;
-      for (; p < e && is_digit(*p); p++) if (n < 15) { f = f * 10 + (uint64_t)(*p - '0'); n++; }
-      if (p == p0) return false;
-      frac = (double)f / POW10[n];
+  if (frac_ok && p < e && (*p == '.' || *p == ',')) {
+    uint64_t f = 0;
+    int n = 0;
+    const char* p0 = ++p;
+    if (e - p >= 3) {   // up to 8 digits at once
+      const uint64_t x = load8(p) ^ 0x3030303030303030ULL;
+      const uint64_t stop = (((x & 0x7f7f7f7f7f7f7f7fULL) + 0x7676767676767676ULL) | x) & 0x8080808080808080ULL;
+      n = stop ? __builtin_ctzll(stop) >> 3 : 8;
+      if (n > e - p) n = (int)(e - p);
+      if (n) {
+        uint64_t t = x << (64 - 8 * n);
+        t = (t * 10 + (t >> 8)) & 0x00ff00ff00ff00ffULL;
+        t = (t * 100 + (t >> 16)) & 0x0000ffff0000ffffULL;
+        f = (uint32_t)(t * 10000 + (t >> 32));
+        p += n;
+      }
     }
+    for (; p < e && is_digit(*p); p++) if (n < 15) { f = f * 10 + (uint64_t)(*p - '0'); n++; }
+    if (p == p0) return false;
+    frac = (double)f / POW10[n];
   }
-  sec += h * 3600 + m * 60 + x;
   if (p < e) {
     if (*p == 'Z') p++;
     else if (*p == '+' || *p == '-') {
@@ -219,6 +222,29 @@ bool parse_dttm(const char* s, const char* e, double* out) {
   }
   *out = (double)sec + frac;
   return true;
+}
+
+// YYYY-MM-DD, then optionally [T ]HH:MM[:SS[.fff]] and Z or +HH[:MM]. Seconds since epoch, UTC.
+bool parse_dttm(const char* s, const char* e, double* out) {
+  int64_t days;
+  if (e - s < 10 || !ymd(s, &days)) return false;
+  int64_t sec = days * 86400;
+  if (e - s == 10) { *out = (double)sec; return true; }
+  if ((s[10] != 'T' && s[10] != ' ') || e - s < 16) return false;
+  if (e - s >= 19) {
+    const uint64_t x = load8(s + 11) ^ load8("00:00:00");
+    if (fits(x, 0x76767f76767f7676ULL)) {
+      const uint64_t t = pairs(x);
+      const uint32_t h = t & 0xff, m = (t >> 24) & 0xff, z = (t >> 48) & 0xff;
+      if (h > 23 || m > 59 || z > 60) return false;
+      sec += h * 3600 + m * 60 + z;
+      if (e - s == 19) { *out = (double)sec; return true; }
+      return dttm_tail(s + 19, e, true, sec, out);
+    }
+  }
+  int h, m;   // no seconds
+  if (!two(s + 11, &h) || s[13] != ':' || !two(s + 14, &m) || h > 23 || m > 59) return false;
+  return dttm_tail(s + 16, e, false, sec + h * 3600 + m * 60, out);
 }
 
 bool parse_bool(const char* s, const char* e, int32_t* out) {
@@ -304,6 +330,11 @@ int slow_i64(const char* s, const char* e, const Dialect& d, bool lz_ok, int64_t
   if (!parse_num(s, e, d.dec, &n) || !n.is_int || (n.lead_zero && !lz_ok)) return 1;
   *out = n.i;
   return 0;
+}
+
+int slow_time(const char* s, const char* e, const Dialect& d, bool clock, double* out) {
+  if (typed_na(s, e, d)) { *out = NA.d; return 0; }
+  return !(clock ? parse_dttm : parse_date)(s, e, out);
 }
 
 }  // namespace rf

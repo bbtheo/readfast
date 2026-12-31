@@ -49,6 +49,14 @@ struct NaSet {
   const char* s[32];
   uint32_t len[32];
   uint64_t lenmask = 0;  // bit k set when some NA string has length k (k < 64)
+  bool value = false;    // one of them, such as -999, could also be read as a number or a date
+  void add(const char* p) {
+    s[n] = p;
+    len[n] = (uint32_t)strlen(p);
+    if (len[n] < 64) lenmask |= (uint64_t)1 << len[n];
+    if (strchr("+-.,0123456789", *p) && strpbrk(p, "0123456789")) value = true;
+    n++;
+  }
   bool has(const char* p, size_t l) const {
     if (l < 64 && !((lenmask >> l) & 1)) return false;
     for (int i = 0; i < n; i++)
@@ -92,6 +100,12 @@ struct Kernels {
                  const Dialect& d, bool lz_ok, int32_t* out);
   size_t (*dbls)(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
                  const Dialect& d, bool lz_ok, double* out);
+  // Whole numbers of any size, with INT64_MIN for missing ones.
+  size_t (*i64s)(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
+                 const Dialect& d, bool lz_ok, int64_t* out);
+  // Dates, or with `clock` datetimes.
+  size_t (*times)(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
+                  const Dialect& d, bool clock, double* out);
   // For each 64-byte block: quotes, backslashes, [ or {, ] or }.
   void (*marks)(const char* p, size_t blocks, uint64_t (*out)[4]);
 };
@@ -124,10 +138,12 @@ bool strip_field(const char*& s, const char*& e, const Dialect& d, bool* quoted)
 Type num_type(const Num& n, bool big_char);
 Type classify(const char* s, const char* e, const Dialect& d);
 
+// parse_date() and parse_dttm() may read up to 28 bytes from s, whatever e is.
 // Slow paths for the column loops: 0 = value (or NA) stored, 1 = not this type.
 int slow_int(const char* s, const char* e, const Dialect& d, bool lz_ok, int32_t* out);
 int slow_dbl(const char* s, const char* e, const Dialect& d, bool lz_ok, double* out);
 int slow_i64(const char* s, const char* e, const Dialect& d, bool lz_ok, int64_t* out);
+int slow_time(const char* s, const char* e, const Dialect& d, bool clock, double* out);
 
 }  // namespace rf
 #endif
