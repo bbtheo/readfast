@@ -187,8 +187,9 @@ class StrCol {
   void add(const char* p, uint32_t len);
   void add_na();
   void add_unescaped(const char* p, uint32_t len, char quote);  // collapses doubled quotes
-  // JSON values from add_na() to unescaped text; see Batch in json.cpp.
-  void push(const char* buf, const uint32_t* at, uint32_t n, bool backslash);
+  // The next n values of a JSON column, at the places in `at` that read_json() describes.
+  // backslash: some of them may have escapes.
+  void push(const char* buf, const uint32_t* at, uint32_t n, bool backslash, bool latin1);
   void end();
  private:
   // Up to 16 bytes are kept right here, with zeros behind them. For longer strings a is the
@@ -434,7 +435,8 @@ class Engine {
 
 int file_kind(const char* p, size_t n);   // from the first bytes: 1 plain, 2 compressed, 3 zip, 4 gzip
 uint64_t hash_bytes(const char* p, size_t n);
-char* unescape(const char* p, const char* e, char* out);   // JSON; out needs room for e - p + 8
+char* unescape(const char* p, const char* e, char* out, bool latin1);   // JSON; out needs room for e - p + 8
+std::string utf8(const std::string& x, bool latin1);   // text of the file for messages
 
 // Decompresses a gzip file of one or more members (inflate.cpp). get() returns the next input,
 // 0 at the end. put() takes the output in pieces and returns false to stop there.

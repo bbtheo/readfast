@@ -134,6 +134,28 @@ test_that("names, NA strings and comments in latin1", {
   expect_identical(rf1(x, col_types = setNames("double", name))[[1]], c(1, 2))
   expect_identical(rf1("\u00e9 z\na,b\n1,x\n", comment = "\u00e9"), data.frame(a = 1L, b = "x"))
   expect_identical(rf1("a\nx\n\u20ac\n", na = "\u20ac")$a, c("x", NA))
+  # JSON may have escapes as well. What latin1 does not have stays one.
+  x <- "{\"\u00e9t\\u00e9\":\"\u00e9 \\u00e9 \\u20ac \\u0041\"}\n{\"\\u00e9t\u00e9\":\"\\u65e5 \\ud83d\\ude00\\n\"}\n"
+  for (lazy in c(TRUE, FALSE))
+    expect_identical(rf1(x, col_select = name, lazy = lazy), setNames(data.frame(c("\u00e9 \u00e9 \u20ac A", "\\u65e5 \\ud83d\\ude00\n")), name))
+  expect_identical(rf1("{\"\\u4E00\":1,\"v\":\"\\u4E00\"}\n{\"\\u4e00\":2,\"v\":\"\\u4e00\"}\n"), data.frame(`\\u4e00` = 1:2, v = c("\\u4e00", "\\u4e00"), check.names = FALSE))
+})
+
+test_that("messages with text from a file are valid, whatever its encoding", {
+  skip_if_not(l10n_info()[["UTF-8"]])
+  latin1 <- function(x) iconv(x, "UTF-8", "latin1", toRaw = TRUE)[[1]]
+  f <- tempfile(c("a", "b"))
+  on.exit(unlink(f))
+  writeBin(latin1("\u00e9t\u00e9,b\nx,1\n"), f[1]); writeBin(latin1("b\n1\n"), f[2])
+  expect_error(read_fast(f, encoding = "latin1", delim = ","), "There is no column \"\u00e9t\u00e9\", but", fixed = TRUE)
+  expect_error(read_fast(rev(f), encoding = "latin1", delim = ","), "There is a column \"\u00e9t\u00e9\" that", fixed = TRUE)
+  near <- function(x, ...) tryCatch(read_fast(x, format = "json", ...), error = conditionMessage)
+  expect_match(near(latin1("{\"a\":x\u00e9}"), encoding = "latin1"), "near: x\u00e9}", fixed = TRUE)
+  for (n in 20:30) {   # cut in the middle of a character
+    x <- near(charToRaw(enc2utf8(paste0("{\"a\":", strrep("x", n), "\u00e9\u20ac\u00e9\u20ac\u00e9}"))))
+    expect_true(validUTF8(x))
+    expect_match(x, paste0("near: ", strrep("x", n)), fixed = TRUE)
+  }
 })
 
 test_that("schema and arguments", {
