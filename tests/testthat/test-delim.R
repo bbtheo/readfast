@@ -195,6 +195,7 @@ test_that("ragged rows are reported or filled", {
     expect_identical(rf("a,b,c\n1,2,3\n4\n\n6,7,8\n", fill = TRUE), data.frame(a = c(1L, 4L, 6L), b = c(2L, NA, 7L), c = c(3L, NA, 8L)))
   })
   expect_identical(names(rf("a,b\n1,2\n3,4\n5,6,7\n", fill = TRUE)), c("a", "b", "V3"))
+  expect_identical(rf('a:b,c\n"x":1\n"y":2\n', fill = TRUE), data.frame(a = c("x", "y"), `b,c` = 1:2, check.names = FALSE))
 })
 
 test_that("delimiters and decimal commas are detected", {
@@ -202,6 +203,7 @@ test_that("delimiters and decimal commas are detected", {
   expect_identical(rf("a;b\n1,5;x\n2,25;y\n"), data.frame(a = c(1.5, 2.25), b = c("x", "y")))
   expect_identical(rf("a;b\n1.5;x,y\n2.25;y,z\n")$a, c(1.5, 2.25))
   expect_identical(rf("just text\nmore words here\n")[[1]], "more words here")
+  for (x in c("\"a\" :\"b\"\n\"x\" :1\n\"y:z\" :2\n", "a : b\n\"x\" : 1\n\"y:z\" : 2\n")) expect_identical(rf(x), data.frame(a = c("x", "y:z"), b = 1:2))
 })
 
 test_that("headers are detected", {
@@ -373,10 +375,35 @@ test_that("types and selections that meet other arguments", {
   }
 })
 
+test_that("a given decimal comma still allows commas as delimiter", {
+  # Other delimiters in the text of most rows
+  for (s in c(";", "|", "\t"))
+    expect_identical(rf(sprintf("id,tags,price\n1,a%1$sb,\"1,5\"\n2,c%1$sd,\"2,5\"\n3,e%1$sf,\"3,5\"\n", s), dec = ","),
+                     data.frame(id = 1:3, tags = paste0(c("a", "c", "e"), s, c("b", "d", "f")), price = c(1.5, 2.5, 3.5)))
+  expect_identical(rf("price;EUR,name\n\"1,5\",a\n\"2,5\",b\n", dec = ","), data.frame(`price;EUR` = c(1.5, 2.5), name = c("a", "b"), check.names = FALSE))
+  # A number has one comma, and a date is no number
+  expect_identical(rf("1,2,3\n4,5,6\n", dec = ","), data.frame(V1 = c(1L, 4L), V2 = c(2L, 5L), V3 = c(3L, 6L)))
+  expect_identical(rf("1,2024-01-31,3\n2,2024-02-01,\"1,5\"\n", dec = ","), data.frame(V1 = 1:2, V2 = as.Date(c("2024-01-31", "2024-02-01")), V3 = c(3, 1.5)))
+  # The first row could be a number, but not the third
+  expect_identical(rf("1,1\n2,2\n3,\n4,4\n", dec = ","), data.frame(V1 = 1:4, V2 = c(1L, 2L, NA, 4L)))
+  expect_identical(rf("1,5 2,5\n1,5 b,c\n", dec = ","), data.frame(V1 = c(1.5, 1.5), V2 = c("2,5", "b,c")))
+  # One column, with what could be a delimiter in one value
+  expect_identical(rf("x\na\nb;c\nd\n", dec = ","), data.frame(x = c("a", "b;c", "d")))
+})
+
 test_that("a given decimal mark is not taken for the delimiter", {
   everywhere({
     expect_identical(rf("x\n1,5\n2,5\n", dec = ","), data.frame(x = c(1.5, 2.5)))
     expect_identical(rf("1,5;2,5\n3,5;4,5\n", dec = ","), data.frame(V1 = c(1.5, 3.5), V2 = c(2.5, 4.5)))
+    expect_identical(rf("a 1,5\nb -2,5\n", dec = ","), data.frame(V1 = c("a", "b"), V2 = c(1.5, -2.5)))
+    expect_identical(rf("-1,5\n2,5\n", dec = ","), data.frame(V1 = c(-1.5, 2.5)))
+    # but names that start with a digit are fine
+    expect_identical(rf('x,2019,2020\na,"1,5",2\nb,"2,5",3\n', dec = ",", header = TRUE),
+                     data.frame(x = c("a", "b"), `2019` = c(1.5, 2.5), `2020` = 2:3, check.names = FALSE))
+    # and so is a header without a name for the row names, as write.table() writes it
+    expect_identical(rf('"n","p"\n"1","Ann","1,5"\n"2","Bob","2,5"\n', dec = ","),
+                     data.frame(V1 = 1:2, n = c("Ann", "Bob"), p = c(1.5, 2.5)))
+    expect_identical(rf('x "m, n"\n1,5 2,5\n3,5 4,5\n', dec = ","), data.frame(x = c(1.5, 3.5), `m, n` = c(2.5, 4.5), check.names = FALSE))
   })
 })
 
@@ -549,6 +576,24 @@ test_that("rows taken from a lazy column stay right", {
     }
     expect_identical(d$x, x)
   }
+})
+
+test_that("with fill, a delimiter need not be in every row to go before a blank", {
+  x <- "first name|home town\nAnna Maria|New York\nit is so\n"   # two blanks in every row
+  d <- read_fast(charToRaw(x), fill = TRUE)
+  expect_identical(d, data.frame(`first name` = c("Anna Maria", "it is so"), `home town` = c("New York", NA), check.names = FALSE))
+  x <- "\"a b\",x y,x y\nsay \"hi\" now\n"
+  expect_named(read_fast(charToRaw(x), fill = TRUE), c("a b", "x y", "x y"))
+  # also if more rows lack it than have any one number of them
+  x <- "name,home town,x,y\nAnn Lee,Rome\nBo Li,Oslo,3\nCy Fox,Bern,3,4\nno data\nto follow\n"
+  expect_identical(rf(x, fill = TRUE), data.frame(name = c("Ann Lee", "Bo Li", "Cy Fox", "no data", "to follow"), `home town` = c("Rome", "Oslo", "Bern", NA, NA),
+                                                  x = c(NA, 3L, 3L, NA, NA), y = c(NA, NA, 4L, NA, NA), check.names = FALSE))
+  expect_identical(rf("1,2024-01-01 10:00:00,5\n2,2024-01-01 11:00:00\n3,2024-01-02 10:00:00,1\n", fill = TRUE)$V3, c(5L, NA, 1L))
+  # but not if only the header has it
+  expect_named(rf("name age city,state\nAnn 5 NY\n", fill = TRUE), c("name", "age", "city,state"))
+  # and decimal commas are no delimiter
+  expect_identical(rf("12,5 3 7,25\n4 1,5 2\n3,5 2,5 1\n2 3 4,5\n", fill = TRUE),
+                   data.frame(V1 = c(12.5, 4, 3.5, 2), V2 = c(3, 1.5, 2.5, 3), V3 = c(7.25, 2, 1, 4.5)))
 })
 
 test_that("text that turns out to differ is rewritten by more threads than read it", {
