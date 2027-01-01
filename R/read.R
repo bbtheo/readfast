@@ -124,7 +124,7 @@ read_fast <- function(file, format = c("auto", "delim", "json", "ndjson", "lines
   }
   if (isFALSE(res)) {   # compressed, empty, a pipe, a URL, a connection, not there, or not valid
     src <- as_sources(file, opts$threads, if (fill) Inf else n_max)   # fill looks at every row
-    if (length(src$temp)) on.exit(unlink(src$temp, recursive = TRUE), add = TRUE)
+    if (length(src$temp)) on.exit(suspendInterrupts(unlink(src$temp, recursive = TRUE)), add = TRUE)
     res <- if (!is.null(src$more)) read_top(src, opts)
     if (is.null(res)) res <- .Call(C_rf_read, src$data, opts, FALSE, FALSE)
   }
@@ -192,7 +192,7 @@ read_fast_schema <- function(file, ...) {
   o[names(args)] <- args
   opts <- do.call(make_opts, unname(o[known]))
   src <- as_sources(file, opts$threads)
-  on.exit(unlink(src$temp, recursive = TRUE), add = TRUE)
+  on.exit(suspendInterrupts(unlink(src$temp, recursive = TRUE)), add = TRUE)
   r <- .Call(C_rf_read, src$data, opts, TRUE, FALSE)
   if (is.null(r)) go_on_interrupt()
   structure(list(name = r[[1L]], type = r[[2L]]), class = "data.frame",   # data.frame() is slow
@@ -305,7 +305,7 @@ usual_opts$chunk <- 131072L   # not what the option says while the package is be
 # what there is, and FALSE if it needs all. After NA, and after an error, there is a new attempt
 # with more of the file. Returns NULL if all of it is needed.
 read_top <- function(src, opts) {
-  if (!is.null(src$con)) on.exit(close(src$con))
+  if (!is.null(src$con)) on.exit(suspendInterrupts(close(src$con)))
   opts$partial <- TRUE
   size <- 5242880   # more than the reader looks at before it checks n_max
   while (!src$more(size)) {
@@ -320,13 +320,14 @@ read_top <- function(src, opts) {
 # Returns the paths or raw vector to read, and temporary files to delete afterwards. With a
 # finite n_max, a compressed file is left to read_top(): more(size) decompresses the first `size`
 # bytes, and returns TRUE if that was all.
+# R often notices Ctrl-C only at the call that closes or deletes a file, so interrupts wait there.
 as_sources <- function(file, threads = 1L, n_max = Inf) {
   if (!is.character(file) || length(file) < 2L) return(as_source(file, n_max))
   if (anyNA(file)) stop("`file` must not contain missing values.", call. = FALSE)
   path <- path.expand(file)
   temp <- character()
   done <- FALSE
-  on.exit(if (!done) unlink(temp, recursive = TRUE))
+  on.exit(if (!done) suspendInterrupts(unlink(temp, recursive = TRUE)))
   url <- which(grepl("^(https?|ftps?)://", file))
   # At the same time, unless the user chose another method, perhaps for a proxy or a password.
   if (length(url) > 1L && getOption("download.file.method", "auto") %in% c("auto", "libcurl") &&
@@ -387,8 +388,12 @@ as_source <- function(file, n_max = Inf, name = file) {
     temp <<- c(temp, f)
     f
   }
+  con <- NULL
   done <- FALSE
-  on.exit(if (!done) unlink(temp, recursive = TRUE))
+  on.exit(if (!done) suspendInterrupts({
+    if (!is.null(con)) close(con)
+    unlink(temp, recursive = TRUE)
+  }))
   if (inherits(file, "connection")) {
     path <- copy_connection(file, new_temp())
   } else {
@@ -407,9 +412,9 @@ as_source <- function(file, n_max = Inf, name = file) {
   kind <- .Call(C_rf_kind, path)
   if (is.na(kind)) stop("File does not exist: ", file, call. = FALSE)
   if (kind == 0L && !inherits(file, "connection")) {
-    con <- file(path, "rb", raw = TRUE)   # empty, or a pipe such as /dev/stdin
+    suspendInterrupts(con <- file(path, "rb", raw = TRUE))   # empty, or a pipe such as /dev/stdin
     path <- copy_connection(con, new_temp())
-    close(con)
+    suspendInterrupts({ close(con); con <- NULL })
     kind <- .Call(C_rf_kind, path)
   }
   if (kind == 3L) {
@@ -433,7 +438,7 @@ as_source <- function(file, n_max = Inf, name = file) {
     gunzip(from, path, name)
   } else if (kind == 2L) {
     size <- .Call(C_rf_full_size, path)
-    con <- gzfile(path, "rb")
+    suspendInterrupts(con <- gzfile(path, "rb"))
     path <- new_temp()
     # R does not tell when bzip2 or zstd data end too early. Damage inside bzip2 data still goes
     # unnoticed.
@@ -449,8 +454,8 @@ as_source <- function(file, n_max = Inf, name = file) {
         end
       }))
     }
-    on.exit(close(con), add = TRUE)
     copy_connection(con, path)
+    suspendInterrupts({ close(con); con <- NULL })
     whole()
   }
   done <- TRUE
@@ -468,25 +473,27 @@ gunzip <- function(from, to, name, threads = 1L, limit = Inf) {
 copy_part <- function(con, path, size) {
   had <- file.size(path)
   total <- if (is.na(had)) 0 else had
-  out <- file(path, "ab")
+  out <- NULL
+  on.exit(if (!is.null(out)) suspendInterrupts(close(out)))
+  suspendInterrupts(out <- file(path, "ab"))
   while (size > 0 && length(x <- readBin(con, "raw", min(size, 4194304)))) {
     writeBin(x, out)
     size <- size - length(x)
     total <- total + length(x)
   }
-  close(out)
+  suspendInterrupts({ close(out); out <- NULL })
   check_size(path, total)
   size > 0
 }
 
 copy_connection <- function(con, path) {
   if (!isOpen(con)) {
+    on.exit(if (isOpen(con)) suspendInterrupts(close(con)), add = TRUE)
     open(con, "rb")
-    on.exit(close(con), add = TRUE)
   }
-  out <- file(path, "wb")
-  open <- TRUE
-  on.exit(if (open) close(out), add = TRUE)
+  out <- NULL
+  on.exit(if (!is.null(out)) suspendInterrupts(close(out)), add = TRUE)
+  suspendInterrupts(out <- file(path, "wb"))
   text <- summary(con)$text == "text"   # as it was opened, by us or before
   size <- 0
   repeat {
@@ -502,8 +509,7 @@ copy_connection <- function(con, path) {
       size <- size + length(x)
     }
   }
-  open <- FALSE
-  close(out)
+  suspendInterrupts({ close(out); out <- NULL })
   check_size(path, size)
   path
 }
