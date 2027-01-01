@@ -85,6 +85,7 @@ struct Count {
   bool blank[2];     // blank lines
   bool odd;          // odd number of quotes in the chunk
   bool any_quote, crlf, nul;
+  bool indent;       // rows that start with white space (only looked for without quotes)
 };
 
 struct Kernels {

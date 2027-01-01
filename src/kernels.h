@@ -89,7 +89,7 @@ static inline uint64_t prefix_xor(uint64_t x) {
 static void count(const char* p, size_t len, const Dialect& d, bool skip_blank, Count* out) {
   const char q = d.quote;
   uint64_t rows0 = 0, rows1 = 0, bad0 = 0, bad1 = 0, nul = 0, crlf = 0, anyq = 0,
-           blank0 = 0, blank1 = 0;
+           blank0 = 0, blank1 = 0, indent = 0;
   uint64_t in = 0;                              // ~0 while an odd number of quotes has been seen
   // Carries: the previous byte ended a row. If we start inside quotes it cannot have.
   uint64_t nl0 = (uint8_t)p[-1] == (uint8_t)d.eol, nl1 = 0;
@@ -138,6 +138,7 @@ static void count(const char* p, size_t len, const Dialect& d, bool skip_blank, 
         if (p[i + b + 1] == '\n') { s0 &= ~((uint64_t)1 << b); s1 &= ~((uint64_t)1 << b); }
       }
     }
+    if (!q) indent |= s0 & (eq2(v, ' ', '\t') | cr);
     rows0 += (uint64_t)__builtin_popcountll(s0);
     rows1 += (uint64_t)__builtin_popcountll(s1);
   }
@@ -150,6 +151,7 @@ static void count(const char* p, size_t len, const Dialect& d, bool skip_blank, 
   out->bad[0] = bad0 != 0; out->bad[1] = bad1 != 0;
   out->blank[0] = blank0 != 0; out->blank[1] = blank1 != 0;
   out->odd = in != 0;
+  out->indent = indent != 0;
   out->any_quote = anyq != 0; out->crlf = crlf != 0; out->nul = nul != 0;
 }
 

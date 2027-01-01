@@ -156,9 +156,9 @@ int main(int argc, char** argv) {
       for (int r = 0, nr = pick(30); r < nr; r++) {
         if (r && arr) s += ",";
         s += "{";
-        for (int c = 0, k = 0; c < 5; c++) if (pick(4)) { if (k++) s += ","; s += format("\"k%d\":%s", c, js[pick(pick(30) ? 14 : 17)]); }
+        for (int c = 0, k = 0; c < 5; c++) if (pick(4)) { if (k++) s += ","; s += format(pick(40) ? "\"k%d\":%s" : "\"\\u006b%d\":%s", c, js[pick(pick(30) ? 14 : 17)]); }
         s += "}";
-        s += pick(4) ? "\n" : arr ? " " : "\n\n";
+        s += pick(4) ? "\n" : arr ? " " : pick(4) ? "\n\n" : pick(2) ? "\n \n" : "\r\n\r \t\r\n";
       }
       if (arr) s += "]";
     }
