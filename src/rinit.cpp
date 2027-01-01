@@ -23,9 +23,12 @@ namespace rf { const Kernels* K = &kernels_base; }
 using namespace rf;
 
 // ---- lazy strings ----
-// data1: external pointer to a LazyCol, cleared once every string exists. It protects the R
-//        strings made so far (or NULL). "" marks the ones still to do.
-// data2: if many strings were made together, the same strings in the order they were made.
+// data1: external pointer to a LazyCol, cleared once every string exists. It then protects a
+//        vector with all of them, and before that the strings made so far (or NULL), in a list
+//        with PAGE strings per element. "" marks the ones still to do.
+// data2: if many strings were made together, the same strings in the order they were made. While
+//        strings are made in row order, the vector with all of them: should that fail halfway,
+//        the text of some is gone already.
 static R_altrep_class_t lazy_class, nogc_class;
 
 static LazyCol* lazy_of(SEXP x) { return (LazyCol*)R_ExternalPtrAddr(R_altrep_data1(x)); }
@@ -47,21 +50,28 @@ static inline SEXP make(const LazyCol* L, const Block& b, uint32_t r) {
 static void check_text(const LazyCol* L) {   // regrouping gives up the text while making strings
   if (L->blocks.empty()) Rf_error("The strings of this column were lost when R ran out of memory. Read the file again.");
 }
-static SEXP lazy_make(const LazyCol* L, uint64_t i) {
+static SEXP lazy_make(SEXP x, const LazyCol* L, uint64_t i) {
   check_text(L);
   size_t lo = 0, hi = L->blocks.size();
   while (hi - lo > 1) {
     size_t m = (lo + hi) / 2;
     if (L->blocks[m].row0 <= i) lo = m; else hi = m;
   }
+  if (!L->blocks[lo].ends) return STRING_ELT(R_altrep_data2(x), (R_xlen_t)i);   // made before something went wrong
   return make(L, L->blocks[lo], (uint32_t)(i - L->blocks[lo].row0));
 }
-static SEXP lazy_cache(SEXP x, const LazyCol* L) {
-  SEXP c = strings_of(x);
-  if (c == R_NilValue) {
-    c = PROTECT(Rf_allocVector(STRSXP, (R_xlen_t)L->n));
-    R_SetExternalPtrProtected(R_altrep_data1(x), c);
+static const R_xlen_t PAGE = 512;
+static SEXP lazy_page(SEXP x, const LazyCol* L, R_xlen_t i) {   // looking at one string takes little memory
+  SEXP all = strings_of(x);
+  if (all == R_NilValue) {
+    all = PROTECT(Rf_allocVector(VECSXP, (R_xlen_t)L->n / PAGE + 1));
+    R_SetExternalPtrProtected(R_altrep_data1(x), all);
     UNPROTECT(1);
+  }
+  SEXP c = VECTOR_ELT(all, i / PAGE);
+  if (c == R_NilValue) {
+    c = Rf_allocVector(STRSXP, PAGE);
+    SET_VECTOR_ELT(all, i / PAGE, c);
   }
   return c;
 }
@@ -88,14 +98,14 @@ struct Making {
 };
 
 static bool regroup(LazyCol* L, SEXP to, uint64_t total) {
+  for (const Block& b : L->blocks)
+    for (uint32_t r = 0; r < b.nrow; r++)
+      if (b.ends[r] & NA_BIT) SET_STRING_ELT(to, (R_xlen_t)(b.row0 + r), NA_STRING);
   try {
     std::unique_ptr<Grouped> g(new Grouped);
     g->build(*L, total);
     L->grouped = std::move(g);
   } catch (...) { return false; }
-  for (const Block& b : L->blocks)
-    for (uint32_t r = 0; r < b.nrow; r++)
-      if (b.ends[r] & NA_BIT) SET_STRING_ELT(to, (R_xlen_t)(b.row0 + r), NA_STRING);
   L->drop_blocks();
   return true;
 }
@@ -122,30 +132,39 @@ static void make_grouped(const Making& m) {
     }
   }
 }
-static void make_in_order(const LazyCol* L, SEXP to) {
-  for (const Block& b : L->blocks)
+static bool plan(LazyCol* L) { try { L->plan(); return true; } catch (...) { return false; } }
+static void make_in_order(LazyCol* L, SEXP to) {
+  const bool give = L->giving_up() || plan(L);   // the former if an earlier attempt failed
+  for (size_t k = 0; k < L->blocks.size(); k++) {
+    Block& b = L->blocks[k];
+    if (!b.ends) continue;
     for (uint32_t r = 0; r < b.nrow; r++) {
       R_xlen_t i = (R_xlen_t)(b.row0 + r);
       if (STRING_ELT(to, i) == R_BlankString) SET_STRING_ELT(to, i, make(L, b, r));
     }
+    if (give) { L->done_with(k); b.ends = nullptr; }
+  }
 }
 
 static SEXP lazy_all(SEXP x) {
   LazyCol* L = lazy_of(x);
   if (!L) return strings_of(x);
   check_text(L);
-  SEXP c = lazy_cache(x, L);
-  if (L->n >= MANY && regroup(L, c, L->n)) {
+  SEXP c = PROTECT(L->giving_up() ? R_altrep_data2(x) : Rf_allocVector(STRSXP, (R_xlen_t)L->n));
+  if (!L->giving_up() && L->n >= MANY && regroup(L, c, L->n)) {
     // Older objects that point to new ones are queued for the collector in the order they
     // were last changed. So the list has to be set before the strings.
     SEXP list = Rf_allocVector(STRSXP, (R_xlen_t)L->grouped->n);
     R_set_altrep_data2(x, list);
-    R_SetExternalPtrProtected(R_altrep_data1(x), c);
     R_xlen_t k = 0;
     make_grouped(Making{&L, &c, &list, &k, 1, nullptr});
   } else {
+    R_set_altrep_data2(x, c);
     make_in_order(L, c);
+    R_set_altrep_data2(x, R_NilValue);
   }
+  R_SetExternalPtrProtected(R_altrep_data1(x), c);
+  UNPROTECT(1);
   lazy_free(R_altrep_data1(x));
   return c;
 }
@@ -157,12 +176,12 @@ static SEXP lazy_elt(SEXP x, R_xlen_t i) {
     if (i + 32 < XLENGTH(c)) __builtin_prefetch(v[i + 32]);   // usually a loop over all of them
     return v[i];
   }
-  SEXP c = lazy_cache(x, L), s = STRING_ELT(c, i);
+  SEXP c = lazy_page(x, L, i), s = STRING_ELT(c, i % PAGE);
   if (s == R_BlankString) {   // keep it, so that the caller need not protect it
     if (L->made >= 1000 && L->made > L->n / 64) return STRING_ELT(lazy_all(x), i);   // wants them all
-    s = lazy_make(L, (uint64_t)i);
-    SET_STRING_ELT(c, i, s);
-    if (s != R_BlankString && ++L->made + L->blanks == L->n) lazy_free(R_altrep_data1(x));
+    s = lazy_make(x, L, (uint64_t)i);
+    SET_STRING_ELT(c, i % PAGE, s);
+    if (s != R_BlankString && ++L->made + L->blanks == L->n) lazy_all(x);
   }
   return s;
 }
@@ -182,16 +201,43 @@ static void* lazy_ptr(SEXP x, Rboolean write) {
 static const void* lazy_ptr_or_null(SEXP x) {
   return lazy_of(x) ? nullptr : (const void*)STRING_PTR_RO(strings_of(x));
 }
+// Lazy columns live outside R's heap, so R does not know when it is worth collecting them.
+static void collect_if_due() {
+  static uint64_t floor_bytes = 0;   // what the last collection left
+  floor_bytes = std::min<uint64_t>(floor_bytes, live_bytes);   // some of it is gone since
+  if (live_bytes > ((uint64_t)256 << 20) && live_bytes > 2 * floor_bytes) { R_gc(); floor_bytes = live_bytes; }
+}
+static const R_xlen_t KEEP = 10000;   // shorter columns are not worth keeping lazy
+
+static LazyCol* pick(const LazyCol* L, const int* i, const double* d, R_xlen_t n) {
+  try { return (i ? L->pick(i, (uint64_t)n) : L->pick(d, (uint64_t)n)).release(); }
+  catch (...) { return nullptr; }
+}
 static SEXP lazy_subset(SEXP x, SEXP idx, SEXP) {   // head(), filters: no need for the rest
   LazyCol* L = lazy_of(x);
   if (!L) return nullptr;
+  check_text(L);
   R_xlen_t n = XLENGTH(idx);
-  if ((uint64_t)n > L->n / 2) return nullptr;
-  SEXP out = PROTECT(Rf_allocVector(STRSXP, n));
   const bool is_int = TYPEOF(idx) == INTSXP;
+  // Copying the text is far cheaper than making strings, so leave them for later. But not time
+  // and again: the strings are then better made once, here.
+  if (n >= KEEP && n <= INT32_MAX && !L->giving_up()) {
+    if ((L->picked += (uint64_t)n) > 4 * L->n) return nullptr;
+    collect_if_due();
+    if (lazy_of(x) != L || L->giving_up()) return nullptr;   // a finalizer has used the column
+    SEXP p = PROTECT(R_MakeExternalPtr(nullptr, R_NilValue, R_NilValue));
+    R_RegisterCFinalizerEx(p, lazy_free, TRUE);
+    SEXP v = PROTECT(R_new_altrep(lazy_class, p, R_NilValue));
+    const int* i = is_int ? INTEGER_RO(idx) : nullptr;
+    const double* d = is_int ? nullptr : REAL_RO(idx);
+    R_SetExternalPtrAddr(p, pick(L, i, d, n));
+    UNPROTECT(2);
+    if (lazy_of(v)) return v;
+  }
+  SEXP out = PROTECT(Rf_allocVector(STRSXP, n));
   for (R_xlen_t k = 0; k < n; k++) {
     double i = is_int ? (INTEGER_ELT(idx, k) == NA_INTEGER ? 0 : INTEGER_ELT(idx, k)) : REAL_ELT(idx, k);
-    SET_STRING_ELT(out, k, i >= 1 && i <= (double)L->n ? lazy_make(L, (uint64_t)i - 1) : NA_STRING);
+    SET_STRING_ELT(out, k, i >= 1 && i <= (double)L->n ? lazy_make(x, L, (uint64_t)i - 1) : NA_STRING);
   }
   UNPROTECT(1);
   return out;
@@ -386,7 +432,7 @@ static void pick_string_modes(State& s) {
       many = d > 30000 || d * 8 > (double)s.e.nrow;
     }
     c.strmode = many ? S_BLOCK : S_DICT;
-    c.keep_lazy = many && s.e.opt.lazy && s.e.nrow >= 10000;
+    c.keep_lazy = many && s.e.opt.lazy && s.e.nrow >= (uint64_t)KEEP;
   }
 }
 
@@ -505,10 +551,7 @@ static SEXP read_body(void* data) {
   State& s = *(State*)data;
   Engine& e = s.e;
   SEXP o = s.opts;
-  // Lazy columns live outside R's heap, so R does not know when it is worth collecting them.
-  static uint64_t floor_bytes = 0;   // what the last collection left
-  floor_bytes = std::min<uint64_t>(floor_bytes, live_bytes);   // some of it is gone since
-  if (live_bytes > ((uint64_t)256 << 20) && live_bytes > 2 * floor_bytes) { R_gc(); floor_bytes = live_bytes; }
+  collect_if_due();
 
   GUARD({
     if (TYPEOF(s.file) == RAWSXP) {

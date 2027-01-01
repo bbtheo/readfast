@@ -171,6 +171,22 @@ void LazyCol::drop_blocks() {
   bytes = 0;
   std::vector<char*>().swap(mem);
   std::vector<Block>().swap(blocks);
+  std::vector<std::atomic<uint32_t>>().swap(uses);
+}
+void LazyCol::plan() {
+  std::sort(mem.begin(), mem.end());
+  std::vector<std::atomic<uint32_t>> n(mem.size());
+  where.resize(blocks.size() * 2);
+  for (size_t i = 0; i < where.size(); i++) {
+    const char* p = i % 2 ? blocks[i / 2].bytes : (const char*)blocks[i / 2].ends;
+    where[i] = (uint32_t)(std::upper_bound(mem.begin(), mem.end(), p) - mem.begin() - 1);
+    n[where[i]]++;
+  }
+  uses.swap(n);
+}
+void LazyCol::done_with(size_t block) {
+  for (size_t i = 2 * block; i < 2 * block + 2; i++)
+    if (--uses[where[i]] == 0) { free(mem[where[i]]); mem[where[i]] = nullptr; }
 }
 LazyCol::~LazyCol() { drop_blocks(); }
 
@@ -196,17 +212,18 @@ template <class F> static void in_parallel(size_t n, F f) {
 Grouped::~Grouped() { for (char*& s : seg_) free(s); }
 void Grouped::drop(int s) { free(seg_[s]); seg_[s] = nullptr; }
 
-void Grouped::build(const LazyCol& c, uint64_t total) {
+void Grouped::build(LazyCol& c, uint64_t total) {
   // R doubles its table, from 2^16 slots, when 85% are in use. That is at about 1.9 strings
   // per slot. Groups are runs of slots in the final table, and in every smaller one too.
   int bits = 16;
   while (bits < 30 && ((uint64_t)2 << bits) < total) bits++;
-  const int shift = bits - 11;
+  const int low = bits - 16;                      // group[] first holds the 16 highest bits
+  const size_t slots = (size_t)1 << bits, words = total == c.n ? slots / 64 : 0;
   const size_t G = GROUPS, nb = c.blocks.size();
   const size_t T = std::max<size_t>(1, std::min<size_t>({(size_t)c.threads, nb, (size_t)(c.n / 8192 + 1)}));
   std::vector<uint16_t> group(c.n);
-  std::vector<uint64_t> at(T * G, 0), count(T, 0);
-  auto each = [&](size_t t, auto f) {   // thread t handles a contiguous range of blocks
+  std::vector<uint64_t> at(T * G, 0), count(T, 0), used(T * words, 0);
+  auto each = [&](size_t t, auto f, bool last) {   // thread t handles a contiguous range of blocks
     for (size_t i = nb * t / T; i < nb * (t + 1) / T; i++) {
       const Block& b = c.blocks[i];
       uint32_t s = 0;
@@ -215,17 +232,34 @@ void Grouped::build(const LazyCol& c, uint64_t total) {
         if (e > s) f(b.row0 + r, b.bytes + s, e - s);
         s = e;
       }
+      if (last) c.done_with(i);
     }
   };
   in_parallel(T, [&](size_t t) {
-    uint64_t* size = &at[t * G], k = 0;
+    uint64_t *slot = used.data() + t * words, k = 0;
     each(t, [&](uint64_t row, const char* p, uint32_t len) {
-      const uint32_t g = (r_hash(p, len) >> shift) & (GROUPS - 1);
-      group[row] = (uint16_t)g;
-      size[g] += 8 + len;
+      const uint32_t h = r_hash(p, len) & (uint32_t)(slots - 1);
+      group[row] = (uint16_t)(h >> low);
+      if (words) slot[h / 64] |= (uint64_t)1 << h % 64;
       k++;
-    });
+    }, false);
     count[t] = k;
+  });
+  // With repeated strings, or numbers in them, which hash badly, fewer slots are in use and the
+  // table stays smaller. In a table of half the size, the slots of both halves are one.
+  for (size_t i = words; i < used.size(); i++) used[i % words] |= used[i];
+  int shift = 5;                                  // from the 16 bits to the 11 of a group
+  for (size_t w = words / 2; shift && w * 64 >= 65536; w /= 2, shift--) {
+    uint64_t k = 0;
+    for (size_t i = 0; i < w; i++) k += (uint64_t)__builtin_popcountll(used[i] |= used[i + w]);
+    if ((double)k > 0.85 * 64 * (double)w) break;
+  }
+  std::vector<uint64_t>().swap(used);
+  in_parallel(T, [&](size_t t) {
+    uint64_t* size = &at[t * G];
+    each(t, [&](uint64_t row, const char*, uint32_t len) {
+      size[group[row] = (group[row] >> shift) & (GROUPS - 1)] += 8 + len;
+    }, false);
   });
   for (uint64_t k : count) n += k;
   uint64_t sum = 0;
@@ -235,6 +269,7 @@ void Grouped::build(const LazyCol& c, uint64_t total) {
     end_[g] = sum;
     if ((g + 1) % PER_SEG == 0 && !(seg_[g / PER_SEG] = (char*)malloc((size_t)sum + 1))) throw std::bad_alloc();
   }
+  c.plan();
   in_parallel(T, [&](size_t t) {
     uint64_t* to = &at[t * G];
     each(t, [&](uint64_t row, const char* p, uint32_t len) {
@@ -244,9 +279,88 @@ void Grouped::build(const LazyCol& c, uint64_t total) {
       memcpy(o, &r, 4);
       memcpy(o + 4, &len, 4);
       memcpy(o + 8, p, len);
-    });
+    }, true);
   });
 }
+
+template <class I> std::unique_ptr<LazyCol> LazyCol::pick(const I* row, uint64_t count) const {
+  std::unique_ptr<LazyCol> out(new LazyCol);
+  out->n = count;
+  out->latin1 = latin1;
+  out->threads = threads;
+  // The block of every 1024th row, so that any row is found in a step or two.
+  std::vector<uint32_t> first((size_t)(n >> 10) + 1);
+  for (size_t i = 0, b = 0; i < first.size(); i++) {
+    while (b + 1 < blocks.size() && blocks[b + 1].row0 <= (uint64_t)i << 10) b++;
+    first[i] = (uint32_t)b;
+  }
+  struct Str { const char* p; uint32_t len, na; };   // before the text is known, p is its end in ends
+  const uint32_t STEP = 8192;
+  const uint64_t MOST = (uint64_t)1 << 30;           // text per block, whose ends have 31 bits
+  std::mutex mu;
+  std::atomic<uint64_t> next{0};
+  std::atomic<bool> failed{false};
+  auto copy = [&](const Str* s, uint32_t m, uint64_t row0, uint64_t text) {
+    const size_t size = (size_t)m * 4 + (size_t)text;
+    char* to = (char*)malloc(size + 1);
+    if (!to) throw std::bad_alloc();
+    Block b;
+    b.row0 = row0; b.nrow = m; b.ends = (uint32_t*)to; b.bytes = to + (size_t)m * 4;
+    char* q = to + (size_t)m * 4;
+    uint64_t blank = 0;
+    for (uint32_t i = 0; i < m; i++) {
+      if (s[i].len) memcpy(q, s[i].p, s[i].len);
+      q += s[i].len;
+      blank += !s[i].len && !s[i].na;
+      ((uint32_t*)to)[i] = (uint32_t)(q - b.bytes) | s[i].na;
+    }
+    std::lock_guard<std::mutex> g(mu);
+    try { out->blocks.push_back(b); out->mem.push_back(to); } catch (...) { free(to); throw; }
+    out->blanks += blank;
+    out->bytes += size;
+    live_bytes += size;
+  };
+  auto work = [&] {
+    std::vector<Str> s(STEP);
+    std::vector<const Block*> in(STEP);
+    for (uint64_t i0; !failed && (i0 = next.fetch_add(STEP)) < count;) {
+      const uint32_t m = (uint32_t)std::min<uint64_t>(STEP, count - i0);
+      const Block* b = blocks.data();
+      for (uint32_t i = 0; i < m; i++) {
+        const double r = (double)row[i0 + i];
+        in[i] = nullptr;
+        if (!(r >= 1 && r <= (double)n)) continue;
+        const uint64_t k = (uint64_t)r - 1;
+        if (k - b->row0 >= b->nrow) {   // also if k is smaller
+          b = &blocks[first[(size_t)(k >> 10)]];
+          while (k - b->row0 >= b->nrow) b++;
+        }
+        in[i] = b;
+        s[i].p = (const char*)(b->ends + (k - b->row0));
+        __builtin_prefetch(s[i].p);
+      }
+      uint32_t from = 0;
+      uint64_t text = 0;
+      for (uint32_t i = 0; i < m; i++) {
+        if (!in[i]) { s[i] = Str{nullptr, 0, NA_BIT}; continue; }
+        const uint32_t* e = (const uint32_t*)s[i].p;
+        const uint32_t start = in[i]->start((uint32_t)(e - in[i]->ends));
+        s[i] = Str{in[i]->bytes + start, (*e & ~NA_BIT) - start, *e & NA_BIT};
+        __builtin_prefetch(s[i].p);
+        if (i > from && text + s[i].len > MOST) { copy(&s[from], i - from, i0 + from, text); from = i; text = 0; }
+        text += s[i].len;
+      }
+      copy(&s[from], m - from, i0 + from, text);
+    }
+  };
+  const uint64_t T = std::max<uint64_t>(1, std::min<uint64_t>((uint64_t)threads, count / 50000));
+  in_parallel((size_t)T, [&](size_t) { try { work(); } catch (...) { failed = true; } });
+  if (failed) throw std::bad_alloc();
+  std::sort(out->blocks.begin(), out->blocks.end(), [](const Block& a, const Block& b) { return a.row0 < b.row0; });
+  return out;
+}
+template std::unique_ptr<LazyCol> LazyCol::pick(const int*, uint64_t) const;
+template std::unique_ptr<LazyCol> LazyCol::pick(const double*, uint64_t) const;
 
 char* StrCol::arena(size_t n) {
   if (n > acap_ - aused_) {

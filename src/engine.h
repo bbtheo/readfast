@@ -83,7 +83,7 @@ struct Grouped {
   static const int GROUPS = 2048, PER_SEG = 64;   // memory is held in segments of 64 groups
   uint64_t n = 0;                                 // strings, without missing and empty ones
   ~Grouped();
-  void build(const LazyCol& c, uint64_t total);   // total: strings about to be made
+  void build(LazyCol& c, uint64_t total);         // takes the text. total: strings about to be made
   const char* begin(int g) const { return seg_[g / PER_SEG] + (g % PER_SEG ? end_[g - 1] : 0); }
   const char* end(int g) const { return seg_[g / PER_SEG] + end_[g]; }
   void drop(int seg);
@@ -102,10 +102,20 @@ struct LazyCol {
   uint64_t blanks = 0;         // non-missing "" values
   bool latin1 = false;
   uint64_t made = 0;           // R strings created one at a time so far
+  uint64_t picked = 0;         // rows copied by pick() so far
   int threads = 1;             // for regrouping
   std::unique_ptr<Grouped> grouped;
+  // The given rows, counted from 1, as a column of their own. Other numbers are missing values.
+  template <class I> std::unique_ptr<LazyCol> pick(const I* row, uint64_t count) const;
+  // To give up the text on the way: plan() first, then done_with() each block, on any thread.
+  void plan();
+  void done_with(size_t block);
+  bool giving_up() const { return !uses.empty(); }
   void drop_blocks();
   ~LazyCol();
+ private:
+  std::vector<std::atomic<uint32_t>> uses;   // blocks still to come in each element of mem
+  std::vector<uint32_t> where;               // two elements of mem for each block: ends, bytes
 };
 extern std::atomic<uint64_t> live_bytes;  // held by all LazyCol objects
 

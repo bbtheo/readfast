@@ -70,6 +70,11 @@ static std::string run(const Texts& texts, size_t chunk, bool simd, int threads,
         Col& c = e.cols[j];
         if (!c.active) continue;
         if (c.type == T_STR) {
+          if (c.lazy && simd && force & 1) {   // turned around twice, the column stays the same
+            std::vector<int> back(e.nrow);
+            for (size_t r = 0; r < back.size(); r++) back[r] = (int)(back.size() - r);
+            c.lazy = c.lazy->pick(back.data(), e.nrow)->pick(back.data(), e.nrow);
+          }
           if (c.lazy) for (const Block& b : c.lazy->blocks) for (uint32_t r = 0; r < b.nrow; r++)
             t[j][b.row0 + r] = b.ends[r] & NA_BIT ? "<NA>" : simd && b.ends[r] > b.start(r) ? "?" : "s:" + std::string(b.bytes + b.start(r), b.ends[r] - b.start(r));
           if (c.lazy && simd) {      // take the other strings from the regrouped text
