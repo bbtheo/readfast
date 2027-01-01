@@ -188,6 +188,14 @@ test_that("bzip2 and zstd files that end too early are an error", {
   unlink(z)
 })
 
+test_that("no connection stays open when reading one fails", {
+  con <- textConnection("a"); f <- tempfile()   # not in binary mode
+  before <- getAllConnections()
+  expect_error(readfast:::copy_part(con, f, 10), "binary")
+  expect_identical(getAllConnections(), before)
+  close(con); unlink(f)
+})
+
 test_that("a full disk is an error", {
   skip_if_not(file.exists("/dev/full") && file.exists("/proc/self/fd"))
   con <- rawConnection(charToRaw(strrep("a,b\n", 5000)))
