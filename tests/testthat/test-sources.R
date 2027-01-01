@@ -64,6 +64,23 @@ test_that("lazy strings behave like ordinary ones", {
   expect_identical(rf(txt, lazy = FALSE)$x, x)
 })
 
+test_that("a lack of memory for text is an error, not an interrupt", {
+  skip_on_cran()
+  skip_on_os(c("windows", "mac"))   # how much R itself needs was only tried on Linux
+  x <- csv(strrep("ab\ncd\nef\n", 1e6))   # takes 23 MB in R
+  was <- mem.maxVSize()
+  # The user's error handler must not run for an error that is caught. Here it would make room.
+  old <- options(error = quote(mem.maxVSize(Inf)))
+  on.exit({ options(old); mem.maxVSize(was) })
+  limit <- gc()[2, 4]   # the lowest that R takes
+  mem.maxVSize(limit)
+  hold <- raw(max(0, limit - gc()[2, 2] - 16) * 2^20)   # leaves 16 MB, of which R wants 13 free
+  got <- tryCatch({ read_fast(x, header = FALSE, threads = 1); "no error" },
+                  error = conditionMessage, interrupt = function(e) "interrupt")
+  mem.maxVSize(was)
+  expect_match(got, "memory")
+})
+
 test_that("a finalizer can use a lazy column while rows are taken from it", {
   skip_on_cran()   # a collection comes only once lazy columns hold 256 MB
   u <- paste0(1:10000, strrep("x", 4000))

@@ -130,9 +130,10 @@ enum StrMode : uint8_t { S_DICT, S_BLOCK };
 struct Codes {
   int width;
   char* p;
+  size_t size = 0;   // if mapped
   Codes(uint64_t n, int width);
-  ~Codes() { free(p); }
   Codes(const Codes&) = delete;
+  ~Codes();
   uint32_t at(uint64_t i) const {
     return width == 1 ? (uint8_t)p[i] : width == 2 ? load2(p + 2 * i) : load4(p + 4 * i);
   }
@@ -143,7 +144,8 @@ struct Entry { uint64_t h; uint32_t off, len, row; };
 
 // The dictionary and the codes of a column while it is read. The width can turn out too small
 // at any time, so there is an array for each, and memory is only used where they are written.
-// With more than `limit` distinct strings the column goes on as text, in a LazyCol.
+// With more than `limit` distinct strings, and fewer than 8 rows for each, the column goes on as
+// text, in a LazyCol.
 class StrCol;
 class DictCol {
  public:
@@ -343,6 +345,8 @@ class Engine {
   std::deque<Col> cols;   // deque: Col is not movable
   std::vector<Chunk> chunks;
   uint64_t nrow = 0;
+  uint64_t row_bytes = 0;           // rough length of a row of text, 0 if not known
+  std::function<void()> chore;      // runs once in the calling thread, while others count
   std::string err;
   Watch* watch = nullptr;           // asked now and then whether to stop
 

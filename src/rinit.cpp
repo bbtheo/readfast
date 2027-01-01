@@ -289,15 +289,22 @@ struct RWatch : Watch {
       snprintf(c.why, sizeof c.why, "%s", Rf_translateChar(STRING_ELT(VECTOR_ELT(cond, 0), 0)));
     return R_NilValue;
   }
-  static void ask(void* data) {
+  struct Job { RWatch* watch; SEXP (*f)(void*); void* data; };
+  static void start(void* data) {
+    Job& j = *(Job*)data;
     SEXP conds = PROTECT(Rf_allocVector(STRSXP, 2));
     SET_STRING_ELT(conds, 0, Rf_mkChar("interrupt"));
     SET_STRING_ELT(conds, 1, Rf_mkChar("error"));
-    R_tryCatch(check, nullptr, conds, caught, data, nullptr, nullptr);
+    R_tryCatch(j.f, j.data, conds, caught, j.watch, nullptr, nullptr);
     UNPROTECT(1);
   }
+  // Runs f. True if an interrupt or an error ended it, or something before it.
   // A collection looks for interrupts as well, so one may come before R_tryCatch() is ready.
-  bool interrupted() override { return stop = !R_ToplevelExec(ask, this) || stop; }
+  bool stops(SEXP (*f)(void*), void* data) {
+    Job j = {this, f, data};
+    return stop = !R_ToplevelExec(start, &j) || stop;
+  }
+  bool interrupted() override { return stops(check, nullptr); }
 };
 
 struct State {
@@ -308,6 +315,7 @@ struct State {
   std::vector<std::string> select, tnames, warn;
   std::vector<int> ttypes;
   bool failed, large;   // large: worth a garbage collection first
+  bool collected = false;   // that happened already, while the rows were counted
 };
 
 static char message[2048];
@@ -380,13 +388,31 @@ static void apply_types(State& s) {
   }
 }
 
+static const uint64_t LARGE = (uint64_t)32 << 20;   // bytes of a result that is worth a collection first
+static const uint64_t SMALL = 256 << 10;            // and of one whose text vectors R fills in no time
+// Whether the result will be that large, as far as can be told before the rows are counted.
+static bool surely_large(const Engine& e) {
+  if (!e.row_bytes) return false;
+  uint64_t size = 0, width = 0;
+  for (const File& f : e.files) size += f.size - f.start;
+  for (const Col& c : e.cols) if (c.type != T_SKIP) width += c.forced && c.type > T_INT ? 8 : 4;
+  return std::min(size / e.row_bytes, e.opt.n_max) * width > LARGE;
+}
+static void collect_now(void*) { R_gc(); }
+
 static void prepare(State& s) {
   Engine& e = s.e;
   if (!s.probe) e.detect();
   if (s.partial && e.json()) return;   // needs all of it
   const bool late = e.json() || e.opt.fill;   // the columns are not all known before counting
   if (!late) apply_types(s);
+  if (!s.schema && !s.partial && !late && surely_large(e))
+    e.chore = [&s] {
+      s.collected = true;
+      if (!R_ToplevelExec(collect_now, nullptr)) { s.c.stop = true; throw Error{"Reading was interrupted."}; }
+    };
   e.count();
+  e.chore = nullptr;
   if (e.opt.fill && !e.json()) apply_types(s);
   e.infer();
   if (e.json()) apply_types(s);
@@ -434,7 +460,7 @@ static void pick_string_modes(State& s) {
     bool many = n >= 30 && distinct * 2 > n;
     if (n >= 30 && distinct * 8 > n && s.e.nrow >= 8 * distinct) {   // a small sample, or short runs of equal values
       const double d = distinct_values(c.sample);
-      many = d > 30000 || d * 8 > (double)s.e.nrow;
+      many = d > 30000 || d * 48 > (double)s.e.nrow;
     }
     c.strmode = many ? S_BLOCK : S_DICT;
     c.keep_lazy = many && s.e.opt.lazy && s.e.nrow >= (uint64_t)KEEP;
@@ -457,28 +483,27 @@ static void allocate(State& s, bool strings) {
 }
 static void allocate_numbers(void* data) { R_ToplevelExec([](void* d) { allocate(*(State*)d, false); }, data); }
 static void allocate_strings(void* data) { R_ToplevelExec([](void* d) { allocate(*(State*)d, true); }, data); }
-static void allocate_rest(void* data) {
+static SEXP allocate_rest(void* data) {
   State& s = *(State*)data;
   bool any = false;
   for (Col& c : s.e.cols) any |= c.active && c.type == T_STR && c.strmode == S_DICT;
-  if (!any) return;
   if (s.large) {
-    without_gc(allocate_strings, data);
+    if (any) without_gc(allocate_strings, data);
     // The collection that R put off comes with the next object, and has to walk every element of
-    // these vectors. So let it happen now, while the other threads work.
+    // text vectors. So let it happen now, while the other threads work.
     Rf_allocVector(RAWSXP, 1);
   }
-  allocate(s, true);   // whatever is still missing, or everything
+  if (any) allocate(s, true);   // whatever is still missing, or everything
+  return R_NilValue;
 }
 
 static void parse_pass(void* data) {   // no R error may leave this function
   State& s = *(State*)data;
+  bool rest = s.large;   // to ask R takes longer than to read a small file
+  for (const Col& c : s.e.cols) rest |= c.active && !c.dest && c.type == T_STR && c.strmode == S_DICT;
   try {
-    s.e.parse([&] {
-      if (R_ToplevelExec(allocate_rest, data)) return;
-      s.c.stop = R_ToplevelExec(allocate_rest, data);   // works now: it was an interrupt during a collection, not a lack of memory
-      throw Error{"R could not allocate memory for the strings."};
-    });
+    // An interrupt during a collection, or a lack of memory: see stopped().
+    s.e.parse([&] { if (rest && s.c.stops(allocate_rest, data)) throw Error{"Reading was interrupted."}; });
     return;
   }
   catch (const Error& e) { snprintf(message, sizeof message, "%s", e.msg.c_str()); }
@@ -669,21 +694,15 @@ static SEXP read_body(void* data) {
       SET_VECTOR_ELT(cols, (R_xlen_t)j, R_NilValue);   // drops the vector of an earlier pass
     }
     s.out = cols;
-    s.large = bytes > ((uint64_t)32 << 20);
+    s.large = bytes > LARGE;
     if (s.large) {
-      // One collection is due after so much is allocated. Doing it before the memory is used
-      // gives garbage back in time. From the second large read on, the result of an earlier one
-      // may be garbage: it goes first, so that malloc() can use its memory again. With dictionary
-      // columns the one that is due comes in allocate_rest().
-      static bool again = false;
-      if (again) R_gc();
+      // The result of an earlier read may be garbage. It goes first, so that malloc() can use its
+      // memory again. Another collection is due after so much is allocated: see allocate_rest().
+      if (!s.collected) R_gc();
+      s.collected = false;
       without_gc(allocate_numbers, &s);
-      bool dict = false;
-      for (Col& c : e.cols) dict |= c.active && c.type == T_STR && c.strmode == S_DICT;
-      if (!again && !dict) R_gc();
-      again = true;
     }
-    allocate(s, false);
+    allocate(s, bytes < SMALL);
     parse_pass(&s);
     if (s.failed && s.c.stop) { UNPROTECT(3); return stopped(s); }
     if (s.failed) Rf_error("%s", message);
