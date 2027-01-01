@@ -438,7 +438,7 @@ void Engine::infer_json() {
         p = members(next_record(p, lines), e, row0 + r, [&](const char* a, const char* z, const Value& v) {
           Col& q = cols[(size_t)json_column(std::string(a, z))];
           q.widen(kind_type(v, row0 + r, e, d.big_char));
-          if (v.kind == J_STRING && r < 400) q.sample.push_back(hash_bytes(v.s, (size_t)(v.e - v.s)));
+          if (v.kind != J_NULL && r < 400) q.saw(hash_bytes(v.s, (size_t)(v.e - v.s)), k);
         });
         if (lines) { end_of_line(p, e, row0 + r); p += *p == ','; }
       }

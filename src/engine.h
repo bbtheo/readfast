@@ -28,6 +28,17 @@ struct Error {
   Error(std::string m, uint64_t at = 0) : msg(std::move(m)), at(at) {}
 };
 
+// A vector whose resize() leaves new elements as they are. There must be room for as many
+// separators as there are bytes, and memory that is never written to costs nothing.
+template <class T> struct Raw : std::allocator<T> {
+  template <class U> struct rebind { typedef Raw<U> other; };
+  Raw() {}
+  template <class U> Raw(const Raw<U>&) {}
+  template <class U> void construct(U*) {}
+  template <class U, class V> void construct(U* p, V&& v) { *p = std::forward<V>(v); }
+};
+typedef std::vector<uint32_t, Raw<uint32_t>> Index;
+
 // ---- input ----
 struct Source {
   int fd = -1;
@@ -129,7 +140,7 @@ class StrCol {
   void push_na();
   void end();
  private:
-  struct Slot { uint64_t h; uint32_t code; };
+  struct Slot { uint32_t h, code; };
   struct Entry { uint32_t off, len; };
   StrOut* out_ = nullptr;
   LazyCol* lazy_ = nullptr;
@@ -160,6 +171,7 @@ struct Col {
   Type type = T_NA;
   bool forced = false;   // type given by the user: bad values become NA
   bool active = true;    // parsed in the current pass
+  bool late = false;     // text that the sample did not show as such everywhere
   void* dest = nullptr;
   StrMode strmode = S_DICT;
   bool keep_lazy = false;               // S_BLOCK: leave the strings for later
@@ -168,7 +180,10 @@ struct Col {
   std::atomic<uint64_t> nbad{0}, bad_row{UINT64_MAX};
   std::atomic<bool> inexact{false};     // whole numbers above 2^53 stored as double
   std::atomic<bool> blank{false};       // only blanks so far, and blanks are not missing
-  std::vector<uint64_t> sample;         // hashes of some of the strings
+  // Hashes of some of the strings, with the number of the stretch they are from in the low 6 bits.
+  std::vector<uint64_t> sample;
+  uint32_t looked = 0;                  // stretches whose strings, if any, are in it
+  void saw(uint64_t hash, size_t stretch) { sample.push_back((hash & ~(uint64_t)63) | stretch); }
   void widen(Type t) {
     uint8_t c = cur.load(std::memory_order_relaxed);
     while (!cur.compare_exchange_weak(c, join((Type)c, t))) {}
@@ -233,7 +248,7 @@ struct Worker {
   Source src;             // the file it is working on, if there are several
   uint32_t file = UINT32_MAX;
   Buf buf, alt;
-  std::vector<uint32_t> idx, idx2;
+  Index idx, idx2;
   std::vector<StrCol> str;
   std::vector<double> scratch;
   struct Extra { Type type; uint64_t row; };
@@ -289,6 +304,7 @@ class Engine {
   void fail(const std::string& m, uint64_t row = 0);
   void check();
   template <class F> void run(int threads, F f);
+  void each(size_t from, size_t to, int threads, const std::function<void(Worker&, size_t)>& f);
   void each_chunk(size_t from, size_t to, const std::function<void(Worker&, size_t)>& f);
   void each_file(const std::vector<uint32_t>& which, const std::function<void(Worker&, uint32_t)>& f);
   const Source& open(Worker& w, uint32_t file);
@@ -312,7 +328,8 @@ class Engine {
   Fields split(Worker& w, const Chunk& c, size_t span, bool known, bool fix = true);
   void regularize(Worker& w, Fields* f, uint64_t row0);
   void read_delim(Worker& w, const Chunk& c, ChunkOut* o);
-  void infer_col(Worker& w, Col& c, const Fields& f, size_t j, size_t from, Type t);
+  void look(bool again);
+  Type infer_col(Worker& w, Col& c, const Fields& f, size_t j, size_t from, Type t);
   size_t typed(Type t, const Fields& f, size_t j, size_t from, bool lz, void* dest, Col* col);
   void strings(StrCol& s, const Fields& f, size_t j);
 
