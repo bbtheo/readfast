@@ -95,6 +95,20 @@ static void common_width(const Rows& rows, size_t* width, double* share) {
   *share = rows.size() > from ? (double)best / (double)(rows.size() - from) : 0;
 }
 
+// The first end of a line in [p, e) that is not inside quotes, or e. The delimiter may not be known yet.
+static const char* line_end(const char* p, const char* e, const Dialect& d, bool quotes, bool cr = true) {
+  auto edge = [&](char c) { return c == d.delim || (c && strchr("\r\n ,\t;|:", c)); };
+  bool in = false;
+  for (const char* s = p; s < e; s++) {
+    if (quotes && *s == d.quote) {
+      if (!in) in = s == p || edge(s[-1]);
+      else if (s[1] == d.quote) s++;   // a pair
+      else in = !edge(s[1]);
+    } else if (!in && (*s == '\n' || (cr && *s == '\r'))) return s;
+  }
+  return e;
+}
+
 // Returns where a file starts, after a byte order mark, skipped lines and comment lines.
 uint64_t Engine::top(const Source& s, Buf& b, bool first) {
   uint64_t at = 0;
@@ -103,7 +117,26 @@ uint64_t Engine::top(const Source& s, Buf& b, bool first) {
   else if (b.avail >= 2 && (!memcmp(b.p, "\xff\xfe", 2) || !memcmp(b.p, "\xfe\xff", 2)))
     throw Error{"The file is UTF-16. Convert it to UTF-8 first, for example with iconv()."};
   if (!json()) {
-    const bool lf = memchr(b.p, '\n', b.avail), cr = memchr(b.p, '\r', b.avail);
+    bool lf, cr;
+    const bool com = !opt.comment.empty() && b.avail - at >= opt.comment.size() &&
+                     !memcmp(b.p + at, opt.comment.data(), opt.comment.size());
+    const bool quotes = d.quote && !opt.skip && !com && opt.format != F_LINES;   // else the first line has none
+    for (;;) {
+      const char *r = (const char*)memchr(b.p, '\r', b.avail), *l = (const char*)memchr(b.p, '\n', b.avail);
+      const char* e = b.p + b.avail;
+      lf = l;
+      cr = r;
+      // A \n near the top that is not inside quotes settles it.
+      if (l && (!r || (l - b.p < 4096 && (!quotes || line_end(b.p + at, e, d, true, false) < e)))) break;
+      // Else this is an old Mac file, perhaps with a \n in a field, or the first line is long.
+      if (r) {
+        const char* q = line_end(b.p + at, e, d, quotes);
+        while (q + 2 < e && *q == '\r' && q[1] == '\r') q++;   // \r\r\n, or empty lines
+        if (q + 1 < e || (b.eof && q < e)) { lf = *q == '\n' || (q + 1 < e && q[1] == '\n'); break; }
+      }
+      if (b.eof || b.avail >= (1u << 20)) break;
+      b.more(s, b.avail * 3, '\n');
+    }
     if (first) { if (cr && !lf) d.eol = '\r'; }
     else if (d.eol == '\r' ? lf : cr && !lf) throw Error{"The line ends differ from those of the first file."};
   }
@@ -494,7 +527,7 @@ Fields Engine::split(Worker& w, const Chunk& c, size_t span, bool known, bool fi
 
   Fields f;
   f.buf = w.buf.p;
-  f.cr = crlf_ || !known;
+  f.cr = (crlf_ || !known) && d.eol == '\n';   // with \r as line end, the byte before an empty field can be one
   if (w.buf.p[-1] == d.eol && c.state == 0) ix[-1] = ~(uint32_t)0;   // so that ix[-1] + 1 == 0
   else {
     while (ix < end && w.buf.p[*ix] != d.eol) ix++;

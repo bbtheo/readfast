@@ -295,3 +295,56 @@ test_that("results match base R on random files", {
   simd(TRUE)
   options(readfast.chunk = NULL)
 })
+
+test_that("a first line as long as the first piece read does not hide its line end", {
+  for (n in 4090:4097) {
+    h <- paste0("a,", strrep("b", n - 2))
+    want <- setNames(data.frame(c(1L, 3L), c(2L, 4L)), c("a", strrep("b", n - 2)))
+    expect_identical(rf(paste0(h, "\r\n1,2\r\n3,4\r\n")), want)
+    expect_identical(rf(paste0(h, "\r\n1,2\r\n3,4")), want)
+    expect_identical(rf(paste0(h, "\r1,2\r3,4\r")), want)
+  }
+  expect_identical(names(rf(paste0("a,\"b\rc\",", strrep("d", 5000), "\n1,2,3\n")))[2], "b\rc")
+  # Old Mac files have \r behind rows and \n inside cells.
+  x <- paste0(c("a,b", paste0(1:2000, ",\"text\""), "3,\"x\ny\"", "4,z"), "\r", collapse = "")
+  expect_identical(rf(x)$b, c(rep("text", 2000), "x\ny", "z"))
+})
+
+test_that("a stray \\r or \\n far down does not pass for the line end", {
+  # Files with \n, a first line of more than 4096 bytes and a \r in a field
+  long <- strrep("c", 5000)
+  x <- paste0("a,", long, "\n1,x\ry\n2,z\n")
+  want <- setNames(data.frame(1:2, c("x\ry", "z")), c("a", long))
+  expect_identical(rf(x), want)
+  expect_identical(nrow(rf(x, format = "lines")), 3L)
+  expect_identical(rf(paste0("# ", long, "\na,b\n1,x\ry\n2,z\n"), comment = "#")$b, c("x\ry", "z"))
+  f <- tempfile(c("a", "b"))
+  for (i in f) writeBin(csv(x), i)
+  expect_identical(read_fast(f), rbind(want, want))
+  # Old Mac files with a \n in a field behind the first 4096 bytes, and quotes at the top that open no field
+  x <- paste0(c(paste0(1:2000, ",text"), "3,\"x\ny\""), "\r", collapse = "")
+  b <- c(rep("text", 2000), "x\ny")
+  for (top in c("# 5\" pipe\r", "# 5 \"pipe\r")) {
+    expect_identical(rf(paste0(top, "a,b\r", x), skip = 1)$b, b)
+    expect_identical(rf(paste0(top, "a,b\r", x), comment = "#")$b, b)
+  }
+  expect_named(rf(paste0("5\" pipe,b\r", x)), c("5\" pipe", "b"))
+  expect_named(rf(paste0("\"a\rz\",b\r", x)), c("a\rz", "b"))
+  for (i in f) writeBin(csv(paste0("a,b\r", x)), i)
+  expect_identical(read_fast(f)$b, c(b, b))
+  unlink(f)
+})
+
+test_that("a \\n inside quotes near the top does not pass for the line end", {
+  expect_identical(rf("name,note\r\"Ann\",\"line 1\nline 2\"\r\"Bob\",\"x\"\r"), data.frame(name = c("Ann", "Bob"), note = c("line 1\nline 2", "x")))
+  expect_identical(rf("a\rb,c\n1,2\n"), data.frame(`a\rb` = 1L, c = 2L, check.names = FALSE))
+  # One file has only a header, and its only \r is the last byte
+  top <- paste0("a", strrep("c", 5000), ",\"b\nc\"\r")
+  f <- tempfile(c("a", "b"))
+  on.exit(unlink(f))
+  writeBin(csv(top), f[1]); writeBin(csv(paste0(top, "1,2\r")), f[2])
+  expect_identical(unname(read_fast(f)), unname(data.frame(1L, 2L)))
+  expect_identical(unname(read_fast(rev(f))), unname(data.frame(1L, 2L)))
+  # \r\r\n, which Windows makes of \r\n in text mode
+  for (n in c(1, 5000)) expect_identical(rf(paste0("a,", strrep("c", n), "\r\r\n1,2\r\r\n3,4\r\r\n"))[[1]], c(1L, 3L))
+})
