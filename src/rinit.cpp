@@ -383,9 +383,10 @@ static void apply_types(State& s) {
 static void prepare(State& s) {
   Engine& e = s.e;
   e.detect();
-  e.fill_columns();
-  if (!e.json()) apply_types(s);
+  const bool late = e.json() || e.opt.fill;   // the columns are not all known before counting
+  if (!late) apply_types(s);
   e.count();
+  if (e.opt.fill && !e.json()) apply_types(s);
   e.infer();
   if (e.json()) apply_types(s);
   for (Col& c : e.cols) {
@@ -503,7 +504,7 @@ static SEXP read_body(void* data) {
   e.opt.header = h == NA_LOGICAL ? -1 : h;
   e.opt.skip = (uint64_t)Rf_asReal(get(o, "skip"));
   double nmax = Rf_asReal(get(o, "n_max"));
-  if (nmax < 4e18) e.opt.n_max = (uint64_t)nmax;
+  if (nmax < 9007199254740992.0) e.opt.n_max = (uint64_t)nmax;   // R sends 2^53 for "all"
   e.opt.fill = Rf_asLogical(get(o, "fill")) == TRUE;
   e.opt.lazy = Rf_asLogical(get(o, "lazy")) == TRUE;
   e.opt.latin1 = Rf_asLogical(get(o, "latin1")) == TRUE;

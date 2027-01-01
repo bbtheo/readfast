@@ -102,6 +102,24 @@ struct Count {
   bool indent;       // rows that start with white space (only looked for without quotes)
 };
 
+// Result of tally(): rows that start in a piece of text, and whether one is a blank line.
+struct Tally {
+  uint64_t rows;
+  bool blank, eol;           // eol: a line ends in this piece
+  uint64_t head, most, tail; // delimiters before the first line end, in the fullest whole line, after the last one
+  void add(const Tally& b) { // b comes right behind this piece
+    rows += b.rows;
+    blank |= b.blank;
+    if (!eol) { head += b.head; most = b.most; tail = b.tail; eol = b.eol; }
+    else if (!b.eol) tail += b.head;
+    else {
+      most = b.most > most ? b.most : most;
+      most = tail + b.head > most ? tail + b.head : most;
+      tail = b.tail;
+    }
+  }
+};
+
 struct Kernels {
   const char* name;
   void (*count)(const char* p, size_t len, const Dialect& d, bool skip_blank, Count* out);
@@ -109,6 +127,14 @@ struct Kernels {
   // inq carries the in-quote state (0 or ~0) between calls. Returns new end of `out`.
   uint32_t* (*index)(const char* p, size_t len, uint32_t base, const Dialect& d,
                      bool quotes, uint64_t* inq, uint32_t* out);
+  // For text with quotes in odd places. *st is the state of step() in delim.cpp, at p and then
+  // behind the last block. index_odd() is like index().
+  uint32_t* (*index_odd)(const char* p, size_t len, uint32_t base, const Dialect& d, uint8_t* st,
+                         uint32_t* out);
+  void (*tally)(const char* p, size_t len, const Dialect& d, bool skip_blank, uint8_t* st, Tally* out);
+  // Copies p[0, len) to `to` with doubled quotes made single, and returns the new length. Reads
+  // up to 64 bytes behind the end of p and may write as many behind the end of `to`.
+  uint32_t (*unescape)(char* to, const char* p, uint32_t len, char quote);
   // Column loops. Field r spans (ix[r*stride - 1], ix[r*stride]). They stop at the first
   // field the fast path and the slow path both reject and return its row, else n.
   size_t (*ints)(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,

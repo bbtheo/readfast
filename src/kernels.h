@@ -175,6 +175,7 @@ static void count(const char* p, size_t len, const Dialect& d, bool skip_blank, 
     rows0 += (uint64_t)__builtin_popcountll(s0);
     rows1 += (uint64_t)__builtin_popcountll(s1);
   }
+  if (cr_c && p[len] == d.eol) crlf = 1;        // also the end that Buf::pad() adds
   if (cl0 | cl1) {                              // quote on the very last byte: look at the next one
     char c = p[len];
     bool ok = c == d.eol || c == d.delim || c == q || c == '\r';
@@ -216,6 +217,116 @@ static uint32_t* index(const char* p, size_t len, uint32_t base, const Dialect& 
   }
   *inq = in;
   return out;
+}
+
+// ---- quotes in odd places ----
+// Which of the 64 bytes at p are inside quotes, by the rules of step() in delim.cpp. The common
+// case, in which every quote either opens a field, closes one or is doubled, takes no loop.
+// q and sep tell where the quotes and the separators are.
+RF_INLINE uint64_t inside(const char* p, const V64& v, uint64_t q, uint64_t sep, const Dialect& d, uint8_t* st) {
+  const uint8_t s = *st;
+  if (!q && s >= 2) return ~(uint64_t)0;
+  const bool trim = d.trim && d.delim != ' ';
+  // A field can start behind a separator, and behind blanks that follow one.
+  const uint64_t blank = trim ? eq(v, ' ') : 0;
+  const uint64_t first = (sep << 1) | (s == 0), skip = blank + (first & blank);
+  const uint8_t last = (sep >> 63) || skip < blank ? 0 : 1;   // state behind the block, if outside quotes
+  if (!q) { *st = last; return 0; }
+  const uint64_t start = first | (skip & ~blank);
+  auto ends = [&](char c) { return c == d.delim || c == d.eol || c == '\r'; };
+  const uint64_t m = prefix_xor(q) ^ (s == 2 ? ~(uint64_t)0 : 0), up = q & m, dn = q & ~m;
+  uint64_t odd = (up & ~(start | (dn << 1) | (s == 3))) | ((dn << 1) & ~(sep | q | eq(v, '\r')));
+  if (dn >> 63) odd |= !(ends(p[64]) || p[64] == d.quote);
+  if (!odd) {
+    *st = m >> 63 ? 2 : dn >> 63 && p[64] == d.quote ? 3 : last;
+    return m;
+  }
+  bool in = s >= 2, half = false;
+  uint64_t turn = 0;           // the quotes that open or close a field
+  if (s == 3) q &= q - 1;
+  while (q) {
+    const int b = __builtin_ctzll(q);
+    q &= q - 1;
+    if (in) {
+      const char* c = p + b + 1;
+      if (*c == d.quote) { if (b == 63) half = true; else q &= q - 1; continue; }
+      if (trim) for (int k = 1; *c == ' ' && k < 32; k++) c++;
+      if (!ends(*c)) continue;
+    } else if (!((start >> b) & 1)) continue;
+    turn |= (uint64_t)1 << b;
+    in = !in;
+  }
+  *st = in ? (half ? 3 : 2) : last;
+  return prefix_xor(turn) ^ (s >= 2 ? ~(uint64_t)0 : 0);
+}
+
+static uint32_t* index_odd(const char* p, size_t len, uint32_t base, const Dialect& d, uint8_t* st,
+                           uint32_t* out) {
+  for (size_t i = 0; i < len; i += 64) {
+    V64 v = load64(p + i);
+    const uint64_t sep = eq2(v, d.delim, d.eol);
+    out = emit(sep & ~inside(p + i, v, eq(v, d.quote), sep, d, st), base + (uint32_t)i, out);
+  }
+  return out;
+}
+
+static void tally(const char* p, size_t len, const Dialect& d, bool skip_blank, uint8_t* st, Tally* t) {
+  uint64_t fresh = *st == 0 && p[-1] == d.eol, rows = 0, blanks = 0, n = 0, most = 0;
+  bool any = false;
+  for (size_t i = 0; i < len; i += 64) {
+    V64 v = load64(p + i);
+    const uint64_t valid = len - i >= 64 ? ~(uint64_t)0 : (((uint64_t)1 << (len - i)) - 1);
+    const uint64_t eol = eq(v, d.eol), cr = d.eol == '\n' ? eq(v, '\r') : 0;
+    const uint64_t delim = eq(v, d.delim), q = d.quote ? eq(v, d.quote) & valid : 0;
+    const uint64_t out = ~inside(p + i, v, q, eol | delim, d, st), nl = eol & out;
+    const uint64_t s = ((nl << 1) | fresh) & valid;
+    fresh = nl >> 63;
+    // A line is blank if its first byte is \n, or \r with \n behind it.
+    uint64_t blank = s & eol, c = s & cr;
+    for (; c; c &= c - 1) if (p[i + (size_t)__builtin_ctzll(c) + 1] == '\n') blank |= c & (0 - c);
+    blanks |= blank;
+    rows += (uint64_t)__builtin_popcountll(skip_blank ? s & ~blank : s);
+    uint64_t in_row = delim & out & valid;
+    for (uint64_t m = nl & valid; m; m &= m - 1) {
+      const uint64_t before = in_row & (m ^ (m - 1));
+      n += (uint64_t)__builtin_popcountll(before);
+      in_row ^= before;
+      if (any) most = n > most ? n : most; else t->head = n;
+      any = true;
+      n = 0;
+    }
+    n += (uint64_t)__builtin_popcountll(in_row);
+  }
+  t->eol = any;
+  t->most = most;
+  t->tail = any ? n : 0;
+  if (!any) t->head = n;
+  t->rows = rows;
+  t->blank = blanks != 0;
+}
+
+static uint32_t unescape(char* to, const char* p, uint32_t len, char quote) {
+  const char* const e = p + len;
+  char* t = to;
+  while (p < e) {
+    uint64_t q = eq(load64(p), quote);
+    uint32_t n = 64, from = 0;
+    if (e - p < 64) { n = (uint32_t)(e - p); q &= ~(uint64_t)0 >> (64 - n); }
+    // All quotes of the block from one mask. Looking for each anew would make every one wait for the last.
+    while (q) {
+      const uint32_t k = (uint32_t)__builtin_ctzll(q) + 1;   // up to a quote, and with it
+      memcpy(t, p + from, 16);
+      if (k - from > 16) memcpy(t + 16, p + from + 16, 48);
+      t += k - from;
+      q &= q - 1;
+      const uint64_t twice = k < 64 ? (q >> k) & 1 : e - p > 64 && p[64] == quote;
+      q &= ~(twice << (k & 63));
+      from = k + (uint32_t)twice;
+    }
+    if (from < n) { memcpy(t, p + from, 64); t += n - from; from = n; }
+    p += from;
+  }
+  return (uint32_t)(t - to);
 }
 
 // ---- JSON structure ----

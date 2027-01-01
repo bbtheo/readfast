@@ -7,10 +7,11 @@ namespace rf {
 static const size_t TAIL = 4096;   // read past the end of a chunk to finish its last row
 static inline size_t up64(size_t n) { return (n + 63) & ~(size_t)63; }
 
-// ---- one byte at a time, for files with quotes in odd places ----
+// ---- one byte at a time ----
 // A quote opens a field only at its start, and closes it only in front of a separator, so
 // 5" pipe and "he said "hi" to me" both survive. States: 0 start of field, 1 unquoted,
 // 2 quoted, 3 quoted and the next byte is the second half of "".
+// inside() in kernels.h does the same for 64 bytes at once.
 // Returns 1 at a delimiter and 2 at the end of a line.
 static inline int step(const char* p, const Dialect& d, uint8_t& st) {
   char c = *p;
@@ -19,7 +20,7 @@ static inline int step(const char* p, const Dialect& d, uint8_t& st) {
     if (c == d.quote) {
       char n = p[1];
       if (n == d.quote) { st = 3; return 0; }
-      if (d.trim) for (int k = 1; n == ' ' && k < 32; k++) n = p[1 + k];
+      if (d.trim && d.delim != ' ') for (int k = 1; n == ' ' && k < 32; k++) n = p[1 + k];
       if (n == d.delim || n == d.eol || n == '\r') st = 1;
     }
     return 0;
@@ -31,6 +32,18 @@ static inline int step(const char* p, const Dialect& d, uint8_t& st) {
     else if (!(c == ' ' && d.trim)) st = 1;
   }
   return 0;
+}
+
+// The state at p[n], if that is not inside quotes and the quotes in p[0, n) are all in the usual
+// places. `was` is the state at p.
+static uint8_t outside(const char* p, size_t n, uint8_t was, const Dialect& d) {
+  const char* z = p + n;
+  if (n && z[-1] == d.quote && d.quote) return *z == d.quote ? 3 : 1;
+  for (; z > p; z--) {
+    if (z[-1] == d.delim || z[-1] == d.eol) return 0;
+    if (z[-1] != ' ' || !d.trim) return 1;
+  }
+  return was;
 }
 
 typedef std::pair<const char*, const char*> Text;
@@ -413,109 +426,131 @@ void Engine::detect_first(Worker& worker, uint32_t file) {
 }
 
 // ---- counting ----
+// What is known about a chunk before it is known in which state it starts.
+struct Piece {
+  Count n;               // right if there are no quotes in odd places
+  uint8_t end[2];        // state behind it, if outside quotes, after starting in state 0 or 1
+  bool quote;            // starts with a quote
+  // For fill = TRUE and for chunks with quotes in odd places, from the likely state outside quotes and from 2.
+  static const uint8_t LOST = 4;
+  bool tallied;
+  uint8_t from, to[2];
+  Tally t[2];
+};
+
 void Engine::count() {
   layout();
   if (json()) { count_json(); return; }
   if (chunks.empty()) return;
-  fill_columns();
   const size_t C = opt.chunk;
   const bool skip = cols.size() > 1;
-  std::vector<Count> cnt(chunks.size());
+  std::vector<Piece> piece(chunks.size());
   uint8_t st = 0;
   size_t i = 0, n = chunks.size();
-  // With n_max, stop reading once there are enough rows.
-  const bool all = opt.n_max == UINT64_MAX;
-  const size_t batch = all ? n : 32;
+  // With n_max, stop reading once there are enough rows. But fill needs to see all of them.
+  const size_t batch = opt.n_max == UINT64_MAX || opt.fill ? n : 32;
+  Tally all = {};
+  uint64_t most = 0;           // delimiters in the fullest row
   uint64_t rows = 0;
-  for (size_t b0 = 0; b0 < n && rows < opt.n_max; b0 += batch) {
+  auto load = [&](Worker& w, const Chunk& c) {
+    w.buf.load(open(w, c.file), c.off, C + 64, files[c.file].start, d.eol);
+    return std::min(C, w.buf.avail);
+  };
+  for (size_t b0 = 0; b0 < n && (rows < opt.n_max || opt.fill); b0 += batch) {
     size_t b1 = std::min(n, b0 + batch);
     each_chunk(b0, b1, [&](Worker& w, size_t k) {
       const Chunk& c = chunks[k];
-      w.buf.load(open(w, c.file), c.off, C + 64, files[c.file].start, d.eol);
-      K->count(w.buf.p, std::min(C, w.buf.avail), d, skip, &cnt[k]);
-      if (cnt[k].nul)
+      Piece& x = piece[k];
+      const size_t len = load(w, c);
+      const char* p = w.buf.p;
+      K->count(p, len, d, skip, &x.n);
+      if (x.n.nul)
         throw Error{format("There is a NUL byte near byte %llu. The file is probably binary, "
                            "compressed or UTF-16.", (unsigned long long)c.off)};
+      if (!d.quote && !opt.fill) return;
+      for (uint8_t s = 0; s < 2; s++) x.end[s] = outside(p, len, s, d);
+      x.quote = *p == d.quote;
+      if (!opt.fill && (!x.n.bad[0] || !x.n.bad[1])) return;
+      // Both states, until they are the same. If that takes long, it did not start inside quotes.
+      x.tallied = true;
+      x.from = x.to[0] = outside(p - LEAD, LEAD, 1, d);
+      x.to[1] = x.n.any_quote ? 2 : Piece::LOST;
+      for (size_t at = 0; at < len; at += 4096) {
+        const size_t m = std::min<size_t>(4096, len - at);
+        const bool same = x.to[0] == x.to[1];
+        Tally t[2] = {};
+        K->tally(p + at, m, d, skip, &x.to[0], &t[0]);
+        if (same) { t[1] = t[0]; x.to[1] = x.to[0]; }
+        else if (at < 16384) K->tally(p + at, m, d, skip, &x.to[1], &t[1]);
+        else x.to[1] = Piece::LOST;
+        for (int h = 0; h < 2; h++) x.t[h].add(t[h]);
+      }
     });
     for (; i < b1; i++) {
       Chunk& c = chunks[i];
-      File& f = files[c.file];
+      const File& f = files[c.file];
+      const Piece& x = piece[i];
       if (c.off == f.start) st = 0;
-      c.state = st ? 1 : 0;
-      if (cnt[i].any_quote) f.quotes = std::max(f.quotes, cnt[i].bad[st] ? Q_SLOW : Q_FAST);
-      crlf_ |= cnt[i].crlf;
-      c.blank = cnt[i].blank[st];
-      c.total = (uint32_t)cnt[i].rows[st];
+      c.state = st;
+      crlf_ |= x.n.crlf;
+      const bool in = st == 2;
+      const bool odd = x.n.bad[in] || (st == 1 && x.quote);
+      c.quotes = odd ? Q_ODD : x.n.any_quote || in ? Q_FAST : Q_NONE;
+      if (odd || opt.fill) {
+        Tally t = {};
+        if (in && !x.n.any_quote) {}   // nothing but text
+        else if (x.tallied && (in ? x.to[1] != Piece::LOST : st == x.from)) { t = x.t[in]; st = x.to[in]; }
+        else named(c.file, [&] {
+          Worker& w = *workers_[0];
+          const size_t len = load(w, c);
+          K->tally(w.buf.p, len, d, skip, &st, &t);
+        });
+        c.total = (uint32_t)t.rows;
+        c.blank = t.blank;
+        if (c.off == f.start) all = Tally();
+        all.add(t);
+        most = std::max(most, std::max(all.head, std::max(all.most, all.tail)));
+      } else {
+        c.total = (uint32_t)x.n.rows[in];
+        c.blank = x.n.blank[in];
+        if (d.quote) st = in != x.n.odd ? 2 : x.end[st != 0];
+      }
+      if (st >= 2 && i + 1 == f.chunk0 + f.nchunk && rows < opt.n_max) named(c.file, [&] { unclosed(f); });
       rows += c.total;
-      st ^= cnt[i].odd;
-      if (st && i + 1 == f.chunk0 + f.nchunk) f.quotes = Q_SLOW;   // unbalanced quotes
     }
   }
+  // Nothing behind the last row wanted matters any more.
+  for (size_t k = 0, r = 0; k < i; r += chunks[k++].total) if (r >= opt.n_max) { i = k; break; }
+  crlf_ |= i < n;              // the last row may end in a chunk that nobody has looked at
   chunks.resize(i);
-
-  std::vector<uint32_t> slow;
-  for (uint32_t k = 0; k < files.size(); k++) if (files[k].quotes == Q_SLOW) slow.push_back(k);
-  if (!slow.empty() && all)
-    each_file(slow, [&](Worker& w, uint32_t k) { count_slow(w, files[k], UINT64_MAX); });
-  else if (!slow.empty()) {   // rows may have been counted wrongly, so it is not clear where to stop
-    layout();
-    Worker w;
-    rows = 0;
-    size_t used = 0;
-    for (uint32_t k = 0; k < files.size() && rows < opt.n_max; k++) {
-      File& f = files[k];
-      f.quotes = Q_SLOW;
-      named(k, [&] { used = count_slow(w, f, opt.n_max - rows); });
-      for (size_t j = f.chunk0; j < used; j++) rows += chunks[j].total;
+  if (opt.fill) {              // the widest row decides the number of columns
+    while (cols.size() < most + 1) {
+      cols.emplace_back();
+      cols.back().name = "V" + std::to_string(cols.size());
     }
-    chunks.resize(used);
+    if (!skip && most) { count(); return; }   // blank lines are no longer rows
   }
   number_rows();
 }
 
-// Counts the rows of one file step by step, until there are `limit`. Returns the chunk after
-// the last one it looked at.
-size_t Engine::count_slow(Worker& w, File& f, uint64_t limit) {
-  const Source& s = open(w, (uint32_t)(&f - files.data()));
-  Buf& b = w.buf;
-  uint8_t st = 0;
-  uint64_t opened = f.start, n = 0;
-  bool fresh = true;     // at the start of a row
-  const bool skip = cols.size() > 1;
-  size_t i = f.chunk0;
-  const size_t to = f.chunk0 + f.nchunk;
-  for (; i < to && n < limit; i++) {
-    Chunk& c = chunks[i];
-    poll();
-    b.load(s, c.off, opt.chunk + 64, f.start, d.eol);
-    size_t len = std::min(opt.chunk, b.avail);
-    c.state = st;
-    c.blank = false;
-    c.total = 0;
-    for (const char *p = b.p, *e = p + len; p < e; p++) {
-      if (fresh) {
-        bool blank = *p == d.eol || (*p == '\r' && p[1] == d.eol);
-        c.blank |= blank;
-        c.total += !(blank && skip);
-        fresh = false;
-      }
-      uint8_t was = st;
-      fresh = step(p, d, st) == 2;
-      if (st == 2 && was < 2) opened = c.off + (uint64_t)(p - b.p);
+// Tells where the quoted field starts that goes on until the end of the file.
+void Engine::unclosed(const File& f) {
+  Worker& w = *workers_[0];
+  for (size_t i = f.chunk0 + f.nchunk; i-- > f.chunk0;) {
+    const Chunk& c = chunks[i];
+    w.buf.load(open(w, c.file), c.off, opt.chunk + 64, f.start, d.eol);
+    uint8_t st = c.state;
+    uint64_t at = UINT64_MAX;
+    for (const char *p = w.buf.p, *e = p + std::min(opt.chunk, w.buf.avail); p < e; p++) {
+      const uint8_t was = st;
+      step(p, d, st);
+      if (st == 2 && was < 2) at = c.off + (uint64_t)(p - w.buf.p);
     }
-    n += c.total;
+    if (at != UINT64_MAX)
+      throw Error{format("The quoted field that starts at byte %llu is never closed. If quotes are "
+                         "ordinary characters in this file, use quote = \"\".",
+                         (unsigned long long)at + 1)};
   }
-  if (i == to && st >= 2)
-    throw Error{format("The quoted field that starts at byte %llu is never closed. If quotes are "
-                       "ordinary characters in this file, use quote = \"\".",
-                       (unsigned long long)opened + 1)};
-  return i;
-}
-
-uint32_t* Engine::index_slow(const char* p, size_t len, uint32_t base, uint8_t* st, uint32_t* out) {
-  for (size_t i = 0; i < len; i++)
-    if (step(p + i, d, *st)) *out++ = base + (uint32_t)i;
-  return out;
 }
 
 // Finds the separators of all rows that start in the first `span` bytes of a chunk.
@@ -527,13 +562,14 @@ Fields Engine::split(Worker& w, const Chunk& c, size_t span, bool known, bool fi
   size_t done = up64(ce);
   if (w.idx.size() < done + 256) w.idx.resize(done + done / 8 + 256);
   uint32_t* ix = w.idx.data() + 1;
-  uint64_t inq = c.state ? ~(uint64_t)0 : 0;
+  uint64_t inq = c.state == 2 ? ~(uint64_t)0 : 0;
   uint8_t st = c.state;
-  auto index = [&](size_t from, size_t len, uint32_t* out) {
-    return file.quotes == Q_SLOW ? index_slow(w.buf.p + from, len, (uint32_t)from, &st, out)
-                            : K->index(w.buf.p + from, len, (uint32_t)from, d, file.quotes == Q_FAST, &inq, out);
-  };
-  uint32_t* end = index(0, done, ix);
+  uint32_t* end;
+  if (c.quotes == Q_ODD) end = K->index_odd(w.buf.p, done, 0, d, &st, ix);
+  else {
+    end = K->index(w.buf.p, done, 0, d, c.quotes == Q_FAST, &inq, ix);
+    if (d.quote) st = inq ? 2 : outside(w.buf.p, done, st, d);
+  }
   // The last row ends at the first newline at or after ce - 1.
   uint32_t* q = end;
   while (q > ix && q[-1] + 1 >= ce) q--;
@@ -554,7 +590,9 @@ Fields Engine::split(Worker& w, const Chunk& c, size_t span, bool known, bool fi
       ix = w.idx.data() + 1;
     }
     q = ix + at;
-    end = index(done, 64, q);
+    // The next chunk may have quotes in odd places, even if this one does not.
+    const char* p = w.buf.p + done;
+    end = d.quote ? K->index_odd(p, 64, (uint32_t)done, d, &st, q) : K->index(p, 64, (uint32_t)done, d, false, &inq, q);
     done += 64;
   }
 
@@ -594,84 +632,72 @@ Fields Engine::split(Worker& w, const Chunk& c, size_t span, bool known, bool fi
 // Rewrites a chunk with blank lines or too short rows into a regular one.
 void Engine::regularize(Worker& w, Fields* f, uint64_t row0) {
   const size_t ncol = cols.size();
-  std::string t;
-  t.reserve((size_t)(f->end[-1] - f->ix[-1]) + 1024);
-  std::vector<uint32_t> ix;
-  const uint32_t* k = f->ix;
+  const char* const buf = f->buf;
+  const size_t from = f->ix[-1] + 1, bytes = f->end[-1] + 1 - from;
+  Buf& t = w.alt;
+  std::vector<uint32_t>& ix = w.idx2;
+  t.avail = 0;
+  t.reserve(bytes);
+  memset(t.mem, d.eol, LEAD);
+  if (ix.size() < w.idx.size()) ix.resize(w.idx.size());
+  size_t nt = 0, ni = 1;                 // used in t and ix
   uint32_t rows = 0;
-  ix.push_back(~(uint32_t)0);
+  ix[0] = ~(uint32_t)0;
+  // Copies the text up to separator z, which starts at separator k.
+  auto copy = [&](const uint32_t* k, const uint32_t* z, size_t extra) {
+    const uint32_t s = k[-1] + 1, shift = (uint32_t)nt - s;
+    const size_t len = *z - s, n = (size_t)(z - k), left = (size_t)(f->end - z);
+    // Room for this, for what is still to come, and for `extra` fields.
+    if (ni + n + left + extra + 1 > ix.size()) ix.resize((ni + n + left + extra) * 3 / 2);
+    t.avail = nt;
+    t.reserve(nt + len + (f->end[-1] - *z) + extra + 1);
+    memcpy(t.p + nt, buf + s, len);
+    nt += len;
+    uint32_t* o = ix.data() + ni;
+    for (size_t i = 0; i < n; i++) o[i] = k[i] + shift;
+    ni += n;
+  };
+  const uint32_t *k = f->ix, *good = k;  // the rows from `good` to k are fine as they are
+  auto flush = [&] {
+    if (good == k) return;
+    copy(good, k - 1, 0);
+    ix[ni++] = (uint32_t)nt;
+    t.p[nt++] = d.eol;
+  };
   while (k < f->end) {
     const uint32_t* z = k;
-    while (f->buf[*z] != d.eol) z++;
-    size_t nf = (size_t)(z - k) + 1;
-    uint32_t s = k[-1] + 1, e = *z;
-    if (e > s && f->buf[e - 1] == '\r') e--;
-    if (ncol > 1 && nf == 1 && s == e) { k = z + 1; continue; }
-    if (nf != ncol && !(nf < ncol && opt.fill)) {
+    while (buf[*z] != d.eol) z++;
+    const size_t nf = (size_t)(z - k) + 1;
+    const uint32_t s = k[-1] + 1;
+    uint32_t e = *z;
+    if (e > s && buf[e - 1] == '\r') e--;
+    const bool blank = ncol > 1 && nf == 1 && s == e;
+    if (nf == ncol && !blank) { k = z + 1; rows++; continue; }
+    flush();
+    good = z + 1;
+    if (blank) { k = z + 1; continue; }
+    if (!(nf < ncol && opt.fill)) {
       if (row0 == UINT64_MAX) { k = z + 1; continue; }   // sampling: the real pass reports it
       throw Error{format("Row %llu has %llu field%s, but %llu %s expected. %s",
                          (unsigned long long)(row0 + rows + 1), (unsigned long long)nf, nf == 1 ? "" : "s",
                          (unsigned long long)ncol, ncol == 1 ? "was" : "were",
                          "Use fill = TRUE to pad short rows with missing values, or check delim and quote.")};
     }
-    uint32_t shift = (uint32_t)t.size() - s;
-    for (const uint32_t* q = k; q < z; q++) ix.push_back(*q + shift);
-    t.append(f->buf + s, e - s);
-    for (size_t m = nf; m < ncol; m++) { ix.push_back((uint32_t)t.size()); t += d.delim; }
-    ix.push_back((uint32_t)t.size());
-    t += d.eol;
+    copy(k, z, ncol - nf);
+    nt -= *z - e;                        // without the \r
+    for (size_t m = nf; m < ncol; m++) { ix[ni++] = (uint32_t)nt; t.p[nt++] = d.delim; }
+    ix[ni++] = (uint32_t)nt;
+    t.p[nt++] = d.eol;
     rows++;
     k = z + 1;
   }
-  w.alt.avail = 0;
-  w.alt.reserve(t.size());
-  memset(w.alt.mem, d.eol, LEAD);
-  memcpy(w.alt.p, t.data(), t.size());
-  memset(w.alt.p + t.size(), d.eol, PAD);
-  w.idx.swap(ix);
-  f->buf = w.alt.p;
-  f->ix = w.idx.data() + 1;
-  f->end = w.idx.data() + w.idx.size();
+  flush();
+  memset(t.p + nt, d.eol, PAD);
+  t.avail = nt;
+  f->buf = t.p;
+  f->ix = ix.data() + 1;
+  f->end = ix.data() + ni;
   f->nrow = rows;
-  f->cr = false;
-}
-
-void Engine::fill_columns() {
-  if (!opt.fill || filled_ || json()) return;
-  if (chunks.empty()) layout();
-  widths();
-  filled_ = true;
-}
-
-// fill = TRUE: the widest row decides the number of columns.
-void Engine::widths() {
-  std::atomic<size_t> widest{cols.size()};
-  std::vector<uint32_t> every;
-  for (uint32_t i = 0; i < files.size(); i++) if (files[i].nchunk) every.push_back(i);
-  // The quote state is not known yet, so go through each file in order.
-  each_file(every, [&](Worker& w, uint32_t i) {
-    const Source& s = open(w, i);
-    const File& f = files[i];
-    Buf& b = w.buf;
-    uint8_t st = 0;
-    size_t nf = 1, most = 1;
-    for (size_t j = f.chunk0; j < f.chunk0 + f.nchunk; j++) {
-      poll();
-      b.load(s, chunks[j].off, opt.chunk + 64, f.start, d.eol);
-      for (const char *p = b.p, *e = p + std::min(opt.chunk, b.avail); p < e; p++) {
-        int k = step(p, d, st);
-        if (k == 1) nf++;
-        else if (k == 2) { most = std::max(most, nf); nf = 1; }
-      }
-    }
-    most = std::max(most, nf);
-    size_t was = widest;
-    while (most > was && !widest.compare_exchange_weak(was, most)) {}
-  });
-  while (cols.size() < widest) {
-    cols.emplace_back();
-    cols.back().name = "V" + std::to_string(cols.size());
-  }
 }
 
 // ---- values ----
