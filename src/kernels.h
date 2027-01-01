@@ -970,11 +970,13 @@ static size_t bools(const char* buf, const uint32_t* ix, size_t stride, size_t n
   RF_CAREFUL_IF(d.na.logical, slow_bool(s, e, d, no_values, out + r))
   static const char* const words[6] = {"TRUE\0\0\0", "true\0\0\0", "True\0\0\0", "FALSE\0\0", "false\0\0", "False\0\0"};
   const uint64_t na_text = na_word(d.na);
+  uint64_t text[6];
+  for (int k = 0; k < 6; k++) text[k] = load8(words[k]);
   size_t r = 0;
 #if defined(RF_AVX2)
   const __m256i na4 = _mm256_set1_epi64x((int64_t)na_text), zero = _mm256_setzero_si256();
   __m256i word[6];
-  for (int k = 0; k < 6; k++) word[k] = _mm256_set1_epi64x((int64_t)load8(words[k]));
+  for (int k = 0; k < 6; k++) word[k] = _mm256_set1_epi64x((int64_t)text[k]);
   int misses = 0;
 #endif
   while (r < n) {
@@ -1011,8 +1013,8 @@ static size_t bools(const char* buf, const uint32_t* ix, size_t stride, size_t n
       const uint32_t len = (uint32_t)(e - s);
       if (len < 8) {   // no branch on the value, which is often random
         const uint64_t w = load8(s) & (((uint64_t)1 << (8 * len)) - 1);
-        const int yes = (w == load8(words[0])) | (w == load8(words[1])) | (w == load8(words[2]));
-        const int no = (w == load8(words[3])) | (w == load8(words[4])) | (w == load8(words[5]));
+        const int yes = (w == text[0]) | (w == text[1]) | (w == text[2]);
+        const int no = (w == text[3]) | (w == text[4]) | (w == text[5]);
         const int missing = (w == na_text) | ((len == 0) & d.empty_na);
         if (missing | ((yes | no) & !no_values)) { out[r] = missing ? NA.i : yes; continue; }
       }

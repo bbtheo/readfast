@@ -17,10 +17,13 @@ test_that("compressed files, connections, URLs and odd paths", {
   expect_identical(read_fast(p("f.csv")), want)
   expect_identical(read_fast(file(p("f.csv"))), want)
   expect_identical(read_fast(textConnection(txt)), want)
-  expect_identical(read_fast(paste0("file://", normalizePath(p("f.csv")))), want)
+  for (top in c("file://", if (.Platform$OS.type == "windows") "file:///")) {
+    url <- paste0(top, normalizePath(p("f.csv")))
+    expect_identical(read_fast(url), want)
+    expect_identical(readfast:::as_source(url)$temp, character())
+  }
   con <- file(p("f.csv")); expect_identical(readfast:::as_source(con)$temp, character())
   expect_error(isOpen(con), "invalid connection")
-  expect_identical(readfast:::as_source(paste0("file://", normalizePath(p("f.csv"))))$temp, character())
   expect_identical(read_fast(file(p("gz"))), want)
   con <- file(p("f.csv"), "rb"); readBin(con, "raw", 4); expect_identical(names(read_fast(con)), c("V1", "V2")); close(con)
   expect_error(read_fast(p("nope.csv")), "does not exist")
