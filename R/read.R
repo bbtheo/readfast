@@ -385,8 +385,8 @@ as_source <- function(file, n_max = Inf, name = file) {
       close(file)   # as copy_connection() does
       file <- path
     }
-  } else if (is_path && startsWith(file, "file:///")) {
-    path <- substring(file, if (.Platform$OS.type == "windows") 9L else 8L)
+  } else if (is_path && startsWith(file, "file://")) {   # on Windows file:///C:/x and file://C:/x
+    path <- substring(file, if (.Platform$OS.type == "windows" && startsWith(file, "file:///")) 9L else 8L)
     if (isTRUE(file.size(path) > 0)) file <- path
   }
   temp <- character()

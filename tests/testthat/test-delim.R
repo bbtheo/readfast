@@ -36,9 +36,9 @@ test_that("doubles are correctly rounded", {
                                        input = text, stdout = TRUE), error = function(e) NULL))   # no python3
   skip_if(length(exact) != length(text), "python3 is needed for exact reference values")
   everywhere({
-    got <- rf(c("x\n", paste0(text, "\n")))$x
+    got <- suppressWarnings(rf(c("x\n", paste0(text, "\n"))))$x   # some lose digits
     expect_identical(got, exact)
-    got <- rf(c("x,y\n", paste0(text, ",", rev(text), "\n")))
+    got <- suppressWarnings(rf(c("x,y\n", paste0(text, ",", rev(text), "\n"))))
     expect_identical(got$x, exact)
     expect_identical(got$y, rev(exact))
   })
@@ -428,7 +428,7 @@ test_that("lost digits are told in all double columns", {
 })
 
 test_that("bigint = \"character\" also works in a column with decimals, in any order", {
-  x <- c("1.5", "9007199254740993", "1e300", "-2")
+  x <- c("1.5", "9007199254740993", "1e22", "-2")   # without long double, as.numeric("1e300") is not exact
   for (v in list(x, rev(x))) {
     expect_identical(rf(paste(c("x", v, ""), collapse = "\n"), bigint = "character")$x, v)
     expect_identical(rf(paste(c("x", v[v != x[2]], ""), collapse = "\n"), bigint = "character")$x, as.numeric(v[v != x[2]]))
