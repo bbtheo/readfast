@@ -59,6 +59,7 @@ struct Row {
 struct Rows {
   std::vector<Text> f;            // fields of all rows
   std::vector<size_t> to;         // where each row ends in f
+  bool open = false;              // the text ends inside quotes
   size_t size() const { return to.size(); }
   Row operator[](size_t i) const { return {f.data() + (i ? to[i - 1] : 0), f.data() + to[i]}; }
 };
@@ -86,6 +87,7 @@ static Rows split_rows(const char* p, const char* e, bool last, const Dialect& d
     else if (k == 2) finish(p);
   }
   if (p == e && last && rows.size() < max_rows && (s < e || rows.f.size() > from)) finish(e);
+  rows.open = st >= 2;
   return rows;
 }
 
@@ -346,9 +348,11 @@ void Engine::detect_first(Worker& worker, uint32_t file) {
     const char (&cand)[6] = dec_comma ? comma_last : usual;
     double top = 0;
     size_t tw = 1;
-    char keep = dec_comma ? ';' : ',';
+    bool found = false;   // with fill, rows may differ, so one that splits the header and most rows will do
+    char keep = ',';      // if nothing splits the rows
+    if (dec_comma) for (char c : {'|', '\t', ';'}) if (keep == ',' || !memchr(p, c, b.avail)) keep = c;
     for (char c : cand) {
-      if ((c == ' ' || c == ':') && top > 0.8) continue;
+      if ((c == ' ' || c == ':') && (top > 0.8 || found)) continue;
       if (!memchr(p, c, b.avail) || c == d.quote) continue;
       Dialect t = d;
       t.delim = c;
@@ -356,16 +360,51 @@ void Engine::detect_first(Worker& worker, uint32_t file) {
       size_t w;
       double sh;
       common_width(r, &w, &sh);
-      if (w < 2) continue;
-      if (dec_comma && c == ',') {   // only if nothing else splits the rows, and the names do not look like 1,5
-        bool number = false;
-        for (auto& x : r[0]) number |= x.first < x.second && *x.first >= '0' && *x.first <= '9';
-        if (top > 0 || r[0].size() < w || number) continue;
+      const bool blank = c == ' ' || c == ':';
+      if (w < 2 && (!opt.fill || blank || r[0].size() < 2)) continue;
+      // Whether every comma is between two digits, as in 1,5 but not as in 1,2,3 or 1,2024-01-31.
+      auto numbers = [](const Row& row) {
+        for (size_t i = 1; i < row.size(); i++) {
+          const char* s = row[i].first;
+          if ((unsigned char)(s[-2] - '0') > 9 || (unsigned char)(*s - '0') > 9) return false;
+          while ((unsigned char)(*s - '0') <= 9) s++;
+          if (*s == ',' || *s == '-') return false;
+        }
+        return true;
+      };
+      bool decimal = c == ',' && numbers(r[0]);
+      if (dec_comma && c == ',') {   // only if nothing else splits the rows
+        bool all = decimal;
+        for (size_t i = 1; i < r.size() && all && sh > 0.98; i++) all = numbers(r[i]);
+        if (top > 0.5 || found || r[0].size() + 1 < w || all) continue;
+        decimal |= r[0].size() < w;   // the header may lack a name for row names. A blank can still win
+      }
+      if (opt.fill && !blank) {
+        size_t k = 0;
+        for (size_t i = 1; i < r.size(); i++) k += r[i].size() > 1;
+        const bool most = !r.open && !decimal && r[0].size() > 1 && k && k * 2 >= r.size() - 1;
+        found |= most;
+        if (w < 2 && !most) continue;
+        if (w < 2) w = r[0].size();
       }
       // The header must split as well, though it may lack a name for row names.
-      if (r[0].size() == 1 || r[0].size() + 1 < w) sh *= 0.5;
-      if ((c == ' ' || c == ':') && (sh < 0.95 || one_time(r, t))) continue;
-      if (sh > top + 0.02 || (sh > top - 0.02 && w > tw && !(c == ' ' || c == ':'))) {
+      if (r[0].size() == 1 || r[0].size() + 1 < w || (dec_comma && decimal)) sh *= 0.5;
+      if (blank) {
+        bool odd = sh < 0.95 || one_time(r, t);
+        for (size_t i = 0; d.quote && i < r.size(); i++) for (const Text& x : r[i]) {   // "a" :b is split at the colon
+          const char* z = x.first - 1;
+          while (*z == ' ') z--;
+          odd |= *x.first == ':' && *z == d.quote;
+        }
+        for (const Text& x : r[0]) {   // a quote inside a quoted name, as in "a b",c d
+          if (!d.quote || *x.first != d.quote) continue;
+          const char* z = x.second;
+          while (z[-1] == ' ') z--;
+          for (const char* s = x.first + 1; s + 1 < z && !odd; s++) if (*s == d.quote && *++s != d.quote) odd = true;
+        }
+        if (odd) continue;
+      }
+      if (sh > top + 0.02 || (sh > top - 0.02 && w > tw && !blank)) {
         top = std::max(sh, top);
         tw = w;
         keep = c;
