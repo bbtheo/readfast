@@ -283,10 +283,10 @@ void Engine::detect_other(Worker& w, uint32_t file, uint32_t first) {
   std::unordered_map<std::string, uint32_t> where;
   for (uint32_t j = 0; j < names.size(); j++) where[names[j]] = j;
   for (const std::string& x : head_)
-    if (!where.count(x)) throw Error{format("There is no column \"%s\", but %s has it.", x.c_str(), other)};
+    if (!where.count(x)) throw Error{format("There is no column \"%s\", but %s has it.", utf8(x, opt.latin1).c_str(), other)};
   for (const std::string& x : names)
     if (std::find(head_.begin(), head_.end(), x) == head_.end())
-      throw Error{format("There is a column \"%s\" that %s does not have.", x.c_str(), other)};
+      throw Error{format("There is a column \"%s\" that %s does not have.", utf8(x, opt.latin1).c_str(), other)};
   if (where.size() != names.size() || names.size() != head_.size() || head_.size() != cols.size())
     throw Error{format("The columns are in a different order than in %s, and cannot be matched by name.", other)};
   for (const std::string& x : head_) f.pos.push_back(where[x]);

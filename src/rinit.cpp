@@ -319,21 +319,6 @@ struct State {
 };
 
 static char message[2048];
-// Messages with names from a latin1 file, for R in UTF-8.
-static std::string utf8(const std::string& x, bool latin1) {
-  static const uint16_t high[32] = {0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F,
-                                    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178};
-  if (!latin1) return x;
-  std::string y;
-  for (char k : x) {
-    uint32_t c = (unsigned char)k;
-    if (c >= 0x80 && c < 0xA0) c = high[c - 0x80];
-    if (c < 0x80) y += (char)c;
-    else if (c < 0x800) { y += (char)(0xC0 | c >> 6); y += (char)(0x80 | (c & 63)); }
-    else { y += (char)(0xE0 | c >> 12); y += (char)(0x80 | (c >> 6 & 63)); y += (char)(0x80 | (c & 63)); }
-  }
-  return y;
-}
 // Runs C++ code that may throw and turns that into an R error once nothing is left to destroy.
 #define GUARD(code)                                                                             \
   do {                                                                                          \

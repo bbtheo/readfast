@@ -63,8 +63,25 @@ static int hex4(const char* p, const char* e) {
   return v;
 }
 
+// What the bytes 0x80 to 0x9F stand for in a latin1 file.
+static const uint16_t CP1252[32] = {0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F,
+                             0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178};
+
+// Messages with names from a latin1 file, for R in UTF-8.
+std::string utf8(const std::string& x, bool latin1) {
+  if (!latin1) return x;
+  std::string y;
+  for (char k : x) {
+    uint32_t c = (unsigned char)k;
+    if (c >= 0x80 && c < 0xA0) c = CP1252[c - 0x80];
+    if (c < 0x80) y += (char)c;
+    else if (c < 0x800) { y += (char)(0xC0 | c >> 6); y += (char)(0x80 | (c & 63)); }
+    else { y += (char)(0xE0 | c >> 12); y += (char)(0x80 | (c >> 6 & 63)); y += (char)(0x80 | (c & 63)); }
+  }
+  return y;
+}
 // Never longer than the text it came from.
-char* unescape(const char* p, const char* e, char* out) {
+char* unescape(const char* p, const char* e, char* out, bool latin1) {
   while (p < e) {
     const uint64_t x = load8(p) ^ 0x5c5c5c5c5c5c5c5cULL, m = (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
     size_t n = m ? (size_t)__builtin_ctzll(m) >> 3 : 8;   // characters in front of a backslash
@@ -82,6 +99,7 @@ char* unescape(const char* p, const char* e, char* out) {
       case 'b': *out++ = '\b'; break;
       case 'f': *out++ = '\f'; break;
       case 'u': {
+        const char* from = p - 2;
         int u = hex4(p, e);
         if (u < 0) { *out++ = '\\'; *out++ = 'u'; break; }
         p += 4;
@@ -93,6 +111,12 @@ char* unescape(const char* p, const char* e, char* out) {
         if (x >= 0xD800 && x < 0xE000) x = 0xFFFD;   // half of a pair
         if (x == 0) break;                           // R strings cannot hold NUL
         if (x < 0x80) *out++ = (char)x;
+        else if (latin1) {
+          const uint16_t* k = std::find(CP1252, CP1252 + 32, x);
+          if (x >= 0xA0 && x < 0x100) *out++ = (char)x;
+          else if (k < CP1252 + 32) *out++ = (char)(0x80 + (k - CP1252));
+          else for (int k = 0; from < p; k++) { *out++ = k % 6 > 1 ? (char)(*from | 0x20) : *from; from++; }   // stays an escape, in small letters
+        }
         else if (x < 0x800) { *out++ = (char)(0xC0 | x >> 6); *out++ = (char)(0x80 | (x & 63)); }
         else if (x < 0x10000) { *out++ = (char)(0xE0 | x >> 12); *out++ = (char)(0x80 | (x >> 6 & 63)); *out++ = (char)(0x80 | (x & 63)); }
         else { *out++ = (char)(0xF0 | x >> 18); *out++ = (char)(0x80 | (x >> 12 & 63)); *out++ = (char)(0x80 | (x >> 6 & 63)); *out++ = (char)(0x80 | (x & 63)); }
@@ -316,7 +340,7 @@ int Engine::json_column(const std::string& raw, bool add) {
   if (it != keys_.end()) return it->second;
   const std::string padded = raw + std::string(8, '\0');
   std::string name(raw.size() + 8, '\0');
-  name.resize((size_t)(unescape(padded.data(), padded.data() + raw.size(), &name[0]) - name.data()));
+  name.resize((size_t)(unescape(padded.data(), padded.data() + raw.size(), &name[0], opt.latin1) - name.data()));
   auto known = names_.find(name);   // perhaps by another spelling
   const int j = known == names_.end() ? (int)cols.size() : known->second;
   if (known == names_.end()) {
@@ -339,6 +363,15 @@ struct Value { Kind kind; const char *s, *e; };
 static std::string excerpt(const char* p, const char* e) {
   std::string x(p, std::min<size_t>(30, (size_t)std::max<ptrdiff_t>(0, e - p)));
   for (char& c : x) if ((unsigned char)c < 32) c = ' ';
+  size_t i = 0;
+  while (i < x.size()) {   // to the first byte that is not UTF-8
+    const unsigned char c = (unsigned char)x[i];
+    size_t n = c < 0x80 ? 1 : c < 0xC2 ? 9 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : c < 0xF5 ? 4 : 9, k = 1;
+    while (k < n && i + k < x.size() && ((unsigned char)x[i + k] & 0xC0) == 0x80) k++;
+    if (k < n && i + k == x.size() && n < 9) { x.resize(i); break; }   // cut in the middle of a character
+    if (k < n) return utf8(x, true);
+    i += n;
+  }
   return x;
 }
 [[noreturn]] static void bad_json(uint64_t row, const char* p, const char* e) {
@@ -611,7 +644,7 @@ void Engine::read_json(Worker& w, const Chunk& c) {
     for (size_t j = 0; j < nc; j++) {
       Slot& s = slot[j];
       if (!s.active) continue;
-      if (s.type == T_STR) w.str[j].push(buf, s.at, m, backslash);
+      if (s.type == T_STR) w.str[j].push(buf, s.at, m, backslash, opt.latin1);
       else if (!s.any) for (uint32_t i = 0; i < m; i++) set_na(s, r0 + i);
       else for (uint32_t i = 0; i < m; i++) {
         const uint32_t* at = s.at + 2 * (size_t)i;
