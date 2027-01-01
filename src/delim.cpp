@@ -5,6 +5,7 @@
 namespace rf {
 
 static const size_t TAIL = 4096;   // read past the end of a chunk to finish its last row
+static const size_t INFER_WORTH = 64 << 10;   // work of guessing types in one place, in bytes to parse
 static inline size_t up64(size_t n) { return (n + 63) & ~(size_t)63; }
 
 // ---- one byte at a time ----
@@ -418,6 +419,8 @@ void Engine::detect_first(Worker& worker, uint32_t file) {
   } else if (h > ncol) {
     ncol = h;
   }
+  // Going from one column to the next has a price, so each needs a fair number of rows in a piece.
+  if (opt.chunk >= 131072) opt.chunk = std::max(opt.chunk, std::min<size_t>(ncol * 256, 256 << 10) / 64 * 64);
   names.resize(std::max(ncol, names.size()));
   for (size_t j = 0; j < ncol; j++) {
     cols.emplace_back();
@@ -448,7 +451,7 @@ void Engine::count() {
   uint8_t st = 0;
   size_t i = 0, n = chunks.size();
   // With n_max, stop reading once there are enough rows. But fill needs to see all of them.
-  const size_t batch = opt.n_max == UINT64_MAX || opt.fill ? n : 32;
+  const size_t batch = opt.n_max == UINT64_MAX || opt.fill ? n : std::max<size_t>(1, 32 * 131072 / std::max<size_t>(C, 131072));
   Tally all = {};
   uint64_t most = 0;           // delimiters in the fullest row
   uint64_t rows = 0;
@@ -617,7 +620,8 @@ Fields Engine::split(Worker& w, const Chunk& c, size_t span, bool known, bool fi
   if (ok) {
     unsigned bad = 0;
     for (size_t k = ncol - 1; k < n; k += ncol) bad |= (unsigned)(f.buf[ix[k]] != d.eol);
-    if (!known) for (size_t k = 0; k < n; k++) bad |= (unsigned)(f.buf[ix[k]] == d.eol) != (k % ncol == ncol - 1);
+    if (!known) for (size_t k = 0; k < n; k += ncol)
+      for (size_t j = 0; j + 1 < ncol; j++) bad |= (unsigned)(f.buf[ix[k + j]] == d.eol);
     ok = !bad;
   }
   f.nrow = (uint32_t)rows;
@@ -635,7 +639,7 @@ void Engine::regularize(Worker& w, Fields* f, uint64_t row0) {
   const char* const buf = f->buf;
   const size_t from = f->ix[-1] + 1, bytes = f->end[-1] + 1 - from;
   Buf& t = w.alt;
-  std::vector<uint32_t>& ix = w.idx2;
+  Index& ix = w.idx2;
   t.avail = 0;
   t.reserve(bytes);
   memset(t.mem, d.eol, LEAD);
@@ -807,7 +811,7 @@ size_t Engine::typed(Type t, const Fields& f, size_t j, size_t from, bool lz, vo
 }
 
 // Works out which type rows [from, nrow) need, given that the rows before fit `t`.
-void Engine::infer_col(Worker& w, Col& c, const Fields& f, size_t j, size_t from, Type t) {
+Type Engine::infer_col(Worker& w, Col& c, const Fields& f, size_t j, size_t from, Type t) {
   if (w.scratch.size() < f.nrow) w.scratch.resize((size_t)f.nrow + f.nrow / 4);
   const size_t stride = cols.size();
   while (from < f.nrow && t != T_STR) {
@@ -820,6 +824,7 @@ void Engine::infer_col(Worker& w, Col& c, const Fields& f, size_t j, size_t from
     t = u == t ? T_STR : u;
   }
   c.widen(t);
+  return t;
 }
 
 void Engine::read_delim(Worker& w, const Chunk& c, ChunkOut* o) {
@@ -855,31 +860,53 @@ void Engine::read_delim(Worker& w, const Chunk& c, ChunkOut* o) {
 }
 
 void Engine::infer() {
-  if (json()) { infer_json(); return; }
-  if (chunks.empty()) return;
-  Worker w;
+  if (json()) infer_json(); else if (!chunks.empty()) look(false);
+}
+
+// Looks at a sample of the rows, for the types of all columns, or again for the text of the
+// columns marked as late. The result must not depend on which thread is first.
+void Engine::look(bool again) {
   // A wrong guess costs another look at that column, so there is no need to be thorough.
   const size_t n = chunks.size(), m = std::min<size_t>(n, 48);
-  for (size_t k = 0; k < m; k++) {
-    size_t i = n == m ? k : k * (n - 1) / (m - 1);
+  each(0, m, nthreads(m * INFER_WORTH), [&](Worker& w, size_t k) {
+    const size_t i = n == m ? k : k * (n - 1) / (m - 1);
     Fields f;
     named(chunks[i].file, [&] {
-      f = split(w, chunks[i], n > 8 && !k ? opt.chunk : std::min<size_t>(opt.chunk, 16384), false);
+      f = split(w, chunks[i], n > 8 && !k ? opt.chunk : std::min(opt.chunk, std::max<size_t>(16384, opt.chunk / 8)), false);
     });
+    std::vector<uint64_t> seen;
     for (size_t q = 0; q < cols.size(); q++) {
       Col& c = cols[q];
       const size_t j = files[chunks[i].file].at(q);
-      if (c.type == T_SKIP) continue;
-      if (!c.forced && c.cur != T_STR) infer_col(w, c, f, j, 0, (Type)c.cur.load());
-      if ((c.forced ? c.type : (Type)c.cur.load()) != T_STR) continue;
-      const uint32_t* ix = f.ix + j;
-      for (uint32_t r = 0; r < std::min(f.nrow, 400u); r++, ix += cols.size()) {
-        const char *s = f.buf + (uint32_t)(ix[-1] + 1), *e = f.buf + ix[0];
-        if (s == e) continue;
-        c.sample.push_back(hash_bytes(s, (size_t)(e - s)));
+      if (c.type == T_SKIP || (again && !c.late)) continue;
+      const Type before = c.forced ? c.type : (Type)c.cur.load();
+      const Type t = c.forced || before == T_STR ? before : infer_col(w, c, f, j, 0, before);
+      if (t != T_STR) {
+        // Nothing but missing values: this stretch has been dealt with as well.
+        if (t == T_NA) { std::lock_guard<std::mutex> g(mu_); c.looked++; }
+        continue;
       }
+      const uint32_t* ix = f.ix + j;
+      const bool cr = f.cr && j + 1 == cols.size();
+      seen.clear();
+      for (uint32_t r = 0; r < std::min(f.nrow, 400u); r++, ix += cols.size()) {
+        FIELD(ix)
+        if (s < e && !d.na.has(s, (size_t)(e - s))) seen.push_back(hash_bytes(s, (size_t)(e - s)));
+      }
+      std::lock_guard<std::mutex> g(mu_);
+      for (uint64_t h : seen) c.saw(h, k);
+      c.looked++;
     }
+  });
+  if (again) return;
+  // Where only some stretches showed that a column is text, which ones were seen after that
+  // depends on the order.
+  bool more = false;
+  for (Col& c : cols) {
+    c.late = !c.forced && c.cur == T_STR && c.looked < m && nrow >= 10000;
+    if (c.late) { c.sample.clear(); more = true; }
   }
+  if (more) look(true);
 }
 
 }  // namespace rf

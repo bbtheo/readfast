@@ -186,7 +186,7 @@ void Grouped::build(const LazyCol& c, uint64_t total) {
   while (bits < 30 && ((uint64_t)2 << bits) < total) bits++;
   const int shift = bits - 11;
   const size_t G = GROUPS, nb = c.blocks.size();
-  const size_t T = std::max<size_t>(1, std::min<size_t>((size_t)c.threads, nb));
+  const size_t T = std::max<size_t>(1, std::min<size_t>({(size_t)c.threads, nb, (size_t)(c.n / 8192 + 1)}));
   std::vector<uint16_t> group(c.n);
   std::vector<uint64_t> at(T * G, 0), count(T, 0);
   auto each = [&](size_t t, auto f) {   // thread t handles a contiguous range of blocks
@@ -255,10 +255,10 @@ void StrCol::begin(StrOut* out, LazyCol* lazy, std::mutex* mu, uint64_t row0, ui
   if (mode == S_DICT) {
     out->reset = fresh_ || dict_.size() > 32768;
     if (out->reset) {
-      tab_.assign(nrow < 128 ? 256 : 1024, Slot{0, NA_CODE});
+      tab_.assign(nrow < 128 ? 64 : 1024, Slot{0, NA_CODE});   // few rows: many columns
       dict_.clear();
       pool_.clear();
-      pool_.reserve(4096);   // never null, even for ""
+      pool_.reserve(nrow < 128 ? 64 : 4096);   // never null, even for ""
       fresh_ = false;
     }
     out->codes.resize(nrow);
@@ -284,7 +284,7 @@ void StrCol::grow_bytes(size_t need) {
 }
 
 void StrCol::grow_dict() {
-  std::vector<Slot> t(tab_.size() * 4, Slot{0, NA_CODE});
+  std::vector<Slot> t(tab_.size() * (tab_.size() < 1024 ? 2 : 4), Slot{0, NA_CODE});
   size_t mask = t.size() - 1;
   for (const Slot& s : tab_) if (s.code != NA_CODE) {
     size_t i = (size_t)s.h & mask;
@@ -305,7 +305,7 @@ inline void StrCol::add(const char* p, uint32_t len) {
     ends_[r_++] = (uint32_t)pos_;
     return;
   }
-  uint64_t h = hash_fast(p, len);
+  const uint32_t h = (uint32_t)hash_fast(p, len);
   size_t mask = tab_.size() - 1, i = (size_t)h & mask;
   for (;; i = (i + 1) & mask) {
     const Slot& s = tab_[i];
@@ -463,12 +463,17 @@ void Engine::each_file(const std::vector<uint32_t>& which, const std::function<v
   });
 }
 
-void Engine::each_chunk(size_t from, size_t to, const std::function<void(Worker&, size_t)>& f) {
+void Engine::each(size_t from, size_t to, int threads, const std::function<void(Worker&, size_t)>& f) {
   std::atomic<size_t> next{from};
+  run((int)std::min<size_t>((size_t)threads, to - from), [&](int id) {
+    for (size_t i; !stop_ && (i = next++) < to;) f(*workers_[(size_t)id], i);
+  });
+}
+
+void Engine::each_chunk(size_t from, size_t to, const std::function<void(Worker&, size_t)>& f) {
   // This work is light, so a thread needs more of it to be worth starting.
-  run(nthreads((uint64_t)(to - from) * opt.chunk / 4), [&](int id) {
-    for (size_t i; !stop_ && (i = next++) < to;)
-      named(chunks[i].file, [&] { poll(); f(*workers_[(size_t)id], i); });
+  each(from, to, nthreads((uint64_t)(to - from) * opt.chunk / 4), [&](Worker& w, size_t i) {
+    named(chunks[i].file, [&] { poll(); f(w, i); });
   });
 }
 
@@ -647,8 +652,9 @@ void Engine::parse(Consumer* cons) {
 }
 
 bool Engine::settle() {
-  bool again = false;
+  bool again = false, late = false;
   for (Col& c : cols) {
+    c.late = false;
     if (!c.active) continue;
     c.active = false;
     if (c.type == T_NA && c.blank) c.widen(T_STR);
@@ -657,7 +663,11 @@ bool Engine::settle() {
     c.active = again = true;
     c.dest = nullptr;
     c.inexact = false;
+    late |= c.late = c.type == T_STR;
+    if (c.late) c.sample.clear();
   }
+  // Text that nearly always differs is better kept as text, which matters from some size on.
+  if (late && nrow >= 10000 && !json()) look(true);
   if (json() && merge_extra()) again = true;
   return again;
 }

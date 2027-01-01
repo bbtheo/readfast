@@ -395,13 +395,46 @@ static void prepare(State& s) {
   }
 }
 
+// About how many distinct values a column has, from a sample of up to 48 stretches of rows (see
+// Col::sample). Values that two stretches share tell (Chao's estimate). Repeats within a stretch
+// do not: in a sorted column every value has them.
+static double distinct_values(std::vector<uint64_t> v) {
+  std::sort(v.begin(), v.end());
+  double all = 0, once = 0, twice = 0;
+  for (size_t i = 0; i < v.size();) {
+    size_t k = 1, j = i + 1;
+    for (; j < v.size() && v[j] >> 6 == v[i] >> 6; j++) k += v[j] != v[j - 1];
+    all++; once += k == 1; twice += k == 2;
+    i = j;
+  }
+  return all + once * once / (2 * std::max(twice, 0.5));
+}
+
+// How many different hashes there are in a sample.
+static size_t distinct_in(const std::vector<uint64_t>& v, std::vector<uint64_t>& slots) {
+  size_t size = 256, distinct = 0;
+  while (size < v.size() * 2) size *= 2;
+  slots.assign(size, 0);
+  for (uint64_t h : v) {
+    h = (h >> 6) + 1;
+    size_t i = (size_t)h & (size - 1);
+    while (slots[i] && slots[i] != h) i = (i + 1) & (size - 1);
+    distinct += !slots[i];
+    slots[i] = h;
+  }
+  return distinct;
+}
+
 static void pick_string_modes(State& s) {
+  std::vector<uint64_t> slots;
   for (Col& c : s.e.cols) {
     if (!c.active || c.type != T_STR) continue;
-    std::vector<uint64_t> v = c.sample;
-    std::sort(v.begin(), v.end());
-    const size_t n = v.size(), distinct = (size_t)(std::unique(v.begin(), v.end()) - v.begin());
-    bool many = n >= 100 && distinct * 2 > n;
+    const size_t n = c.sample.size(), distinct = distinct_in(c.sample, slots);
+    bool many = n >= 30 && distinct * 2 > n;
+    if (many && s.e.nrow >= 8 * distinct) {   // the sample may just be small
+      const double d = distinct_values(c.sample);
+      many = d > 30000 || d * 8 > (double)s.e.nrow;
+    }
     c.strmode = many ? S_BLOCK : S_DICT;
     c.keep_lazy = many && s.e.opt.lazy && s.e.nrow >= 10000;
   }
@@ -447,7 +480,7 @@ static void make_eager(void* data) {
     if (!c.active || !c.lazy || c.keep_lazy) continue;
     LazyCol* L = c.lazy.get();
     SEXP v = PROTECT(Rf_allocVector(STRSXP, (R_xlen_t)L->n));
-    if (total >= MANY && regroup(L, v, total)) {
+    if (total >= MANY && L->n >= std::min<uint64_t>(MANY, 4096) && regroup(L, v, total)) {   // many short columns: not worth it
       col[m] = L;
       to[m] = v;
       k[m] = 0;
@@ -620,7 +653,7 @@ static SEXP read_body(void* data) {
       }
       UNPROTECT(1);
     }
-    again = e.settle();
+    GUARD(again = e.settle());
     if (!again) break;
   }
 
