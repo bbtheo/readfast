@@ -510,6 +510,7 @@ void Engine::number_rows() {
 
 void Engine::parse(Consumer* cons) {
   bool eager = false;
+  if (!json()) odd_.assign(chunks.size() * ((cols.size() + 7) / 8), 0);
   const int T = nthreads(todo());
   while ((int)workers_.size() < T) workers_.emplace_back(new Worker);
   for (size_t j = 0; j < cols.size(); j++) {
@@ -651,21 +652,71 @@ void Engine::parse(Consumer* cons) {
     }
 }
 
+// Fills a chunk of column j from its values of the last pass.
+void Engine::convert(Worker& w, size_t j, const Chunk& c, ChunkOut* o) {
+  Col& k = cols[j];
+  const size_t n = c.nrow;
+  if (k.type == T_STR) {   // nothing but missing values; the calling thread may be setting k.dest
+    StrCol& s = w.str[j];
+    s.begin(o->str.empty() ? nullptr : &o->str[j], k.lazy.get(), &mu_, c.row0, c.nrow);
+    for (size_t r = 0; r < n; r++) s.add_na();
+    s.end();
+    return;
+  }
+  int32_t* i = (int32_t*)k.dest + c.row0;
+  double* d = (double*)k.dest + c.row0;
+  const bool i64 = k.type == T_I64 && opt.big == BIG_INT64;
+  const int64_t none = INT64_MIN;
+  if (k.from == T_NA) {
+    if (k.type == T_INT) std::fill_n(i, n, NA.i);
+    else if (i64) for (size_t r = 0; r < n; r++) memcpy(d + r, &none, 8);
+    else if (k.type != T_BOOL) std::fill_n(d, n, NA.d);
+  } else if (k.from == T_INT) {
+    const int32_t* v = k.old + c.row0;
+    if (i64) for (size_t r = 0; r < n; r++) { const int64_t x = v[r] == NA.i ? none : v[r]; memcpy(d + r, &x, 8); }
+    else for (size_t r = 0; r < n; r++) d[r] = v[r] == NA.i ? NA.d : v[r];
+  } else if (k.from == T_DATE) {
+    for (size_t r = 0; r < n; r++) if (memcmp(d + r, &NA.d, 8)) d[r] *= 86400;
+  } else if (opt.big == BIG_INT64) {   // T_I64 to T_DBL, otherwise the same thing
+    for (size_t r = 0; r < n; r++) {
+      int64_t x;
+      memcpy(&x, d + r, 8);
+      if (x != none && (x > (int64_t)MAX_EXACT || x < -(int64_t)MAX_EXACT) && !k.inexact) k.inexact = true;
+      d[r] = x == none ? NA.d : (double)x;
+    }
+  }
+}
+
 bool Engine::settle() {
-  bool again = false, late = false;
+  bool again = false, late = false, kept = false;
+  uint64_t bytes = 0;
   for (Col& c : cols) {
     c.late = false;
     if (!c.active) continue;
     c.active = false;
+    c.kept = false;
+    c.old = nullptr;
     if (c.type == T_NA && c.blank) c.widen(T_STR);
     if (c.forced || c.cur == c.type) continue;
+    c.from = c.type;
     c.type = (Type)c.cur.load();
     c.active = again = true;
-    c.dest = nullptr;
+    const bool lost = c.inexact;
     c.inexact = false;
-    late |= c.late = c.type == T_STR;
+    late |= c.late = c.type == T_STR && c.from != T_NA;   // those were empty in the sample
     if (c.late) c.sample.clear();
+    c.kept = !json() && (c.from == T_NA || (c.type != T_STR && c.from != T_BOOL));
+    if (c.kept && c.from == T_INT && (bytes += nrow * 4) > ((uint64_t)32 << 20)) c.kept = false;   // memory for both
+    if (c.kept) {
+      kept = true;
+      // The chunks that are converted do not show it again.
+      c.inexact = lost && c.type == T_DBL;
+      if (c.from == T_INT) c.old = (const int32_t*)c.dest;
+      else if (c.from != T_NA || c.type == T_BOOL) continue;   // converted where they are
+    }
+    c.dest = nullptr;
   }
+  if (kept) was_.swap(odd_); else was_.clear();
   // Text that nearly always differs is better kept as text, which matters from some size on.
   if (late && nrow >= 10000 && !json()) look(true);
   if (json() && merge_extra()) again = true;

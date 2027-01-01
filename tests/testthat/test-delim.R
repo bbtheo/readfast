@@ -237,6 +237,8 @@ test_that("skip, comment, n_max, select and types", {
 
 test_that("missing value strings and trimming", {
   expect_identical(rf("a,b\n-,x\n2,-\n", na = c("-", "")), data.frame(a = c(NA, 2L), b = c("x", NA)))
+  x <- replace(character(60000), 30000, "n/a ")   # blanks go first, also behind the sample
+  expect_identical(rf(c("k,x\n", paste0("k,", x, "\n")), na = c("", "n/a "))$x[30000], "n/a")
   expect_identical(rf("a,b\nx,\ny,NA\n", na = "NA")$b, c("", NA))
   everywhere({
     expect_identical(rf("a, b\n 1 , x \n 2,y\n"), data.frame(a = 1:2, b = c("x", "y")))
@@ -450,10 +452,67 @@ test_that("several missing value strings are recognised in every kind of column"
   everywhere(expect_identical(rf(c("k,x\n", rep(c("k,1.5\n", "k,-\n"), 6)))$x, rep(c("1.5", "-"), 6)))
 })
 
+test_that("a late text column with mostly distinct values stays lazy", {
+  n <- 60000L
+  x <- charToRaw(paste(c("id,v", paste0(seq_len(n), ",", replace(seq_len(n), 41000, "x")), ""), collapse = "\n"))
+  v <- read_fast(x)$v
+  expect_true(.Call(readfast:::C_rf_is_lazy, v))
+  expect_identical(v, replace(as.character(seq_len(n)), 41000, "x"))
+  y <- charToRaw(paste0("{\"v\":", replace(seq_len(n), 41000, "\"x\""), "}\n", collapse = ""))
+  expect_true(.Call(readfast:::C_rf_is_lazy, read_fast(y)$v))
+  expect_true(.Call(readfast:::C_rf_is_lazy, read_fast(y, col_types = "character")$v))
+  expect_identical(read_fast(y)$v, v)
+})
+
+test_that("values that already fit are kept when a column gets a wider type", {
+  n <- 60000L
+  day <- rep(c("2024-01-31", "NA", "1969-12-31"), length.out = n)
+  num <- c(NA, seq_len(n - 1L) - 5L)
+  one <- function(v, x) { v[41000] <- x; v }
+  same <- function(v, type, ...) {   # as if the type had been known from the start
+    x <- charToRaw(paste(c("id,v", paste0(seq_len(n), ",", v), ""), collapse = "\n"))
+    want <- read_fast(x, threads = 1, col_types = c(v = type), ...)
+    for (th in c(1, 3)) expect_identical(read_fast(x, threads = th, ...), want)
+  }
+  empty <- rep(c("", "NA", " "), length.out = n)
+  for (x in list(c("7", "integer"), c("TRUE", "logical"), c("1.5", "double"), c("3000000000", "double"),
+                 c("2024-01-31", "date"), c("2024-01-31 10:00:00", "datetime"), c("x", "character")))
+    same(one(empty, x[1]), x[2])
+  same(replace(one(empty, "x"), c(30000, 59000), c("\"NA\"", "\"\"")), "character")
+  same(one(num, "0.5"), "double")
+  same(one(num, "3000000000"), "double")
+  same(one(num, "3000000000"), "integer64", bigint = "integer64")
+  big <- sprintf("%.0f", num * 1e6)
+  same(one(big, "0.5"), "double", bigint = "integer64")
+  same(one(big, "0.5"), "double")
+  same(one(day, "2024-01-31 10:00:00.5"), "datetime")
+  same(one(num, "x"), "character")
+  same(one(day, "x"), "character")
+})
+
 test_that("a \\r at the very end of a file whose data fills whole blocks is not part of the value", {
   x <- paste0("a,b\n", strrep("1,2\n", 15), "1,2\r")
   expect_equal(nchar(x) - 4, 64)
   expect_equal(read_fast(charToRaw(x))$b, rep(2L, 16))
+})
+
+test_that("the warning about lost digits survives a partial second pass", {
+  # whole numbers above 2^53 in the first piece only, and a decimal in the last one only
+  x <- paste0("a,b\n", strrep("9007199254740995,1\n", 20000), strrep("12345678901,1\n", 20000), "1.5,1\n")
+  for (n in c(1, 4)) {
+    expect_warning(r <- read_fast(charToRaw(x), threads = n), "lose digits")
+    expect_type(r$a, "double")
+    expect_equal(r$a[40001], 1.5)
+  }
+  x <- paste0("a,b\n", strrep("12345678901,1\n", 40000), "1.5,1\n")
+  expect_silent(read_fast(charToRaw(x)))
+})
+
+test_that("how a text column is stored does not depend on the number of threads", {
+  # numbers in most places, text here and there
+  x <- paste0("id,v\n", paste0(ifelse(seq_len(60000) %% 7000 == 0, "x", ""), seq_len(60000), ",1", collapse = "\n"))
+  lazy <- vapply(c(1, 2, 6, 6, 6), function(n) .Call(readfast:::C_rf_is_lazy, read_fast(charToRaw(x), threads = n)$id), NA)
+  expect_identical(lazy, rep(lazy[1], 5))
 })
 
 test_that("of several bad rows the first is reported", {
@@ -461,4 +520,10 @@ test_that("of several bad rows the first is reported", {
   x[c(8190, 8196)] <- "1234567"   # the end of one piece of the file and the start of the next
   txt <- charToRaw(paste0(x, "\n", collapse = ""))
   for (i in 1:50) expect_error(read_fast(txt, header = FALSE, threads = 4), "Row 8190 ")
+})
+
+test_that("a column that is empty but for one remark is read by several threads", {
+  x <- replace(character(150000), 70001, "a remark")   # ThreadSanitizer saw a race here
+  txt <- charToRaw(paste0("id,note,x\n", paste0(seq_along(x), ",", x, ",7\n", collapse = "")))
+  for (i in 1:5) expect_identical(read_fast(txt, threads = 4)$note, replace(x, x == "", NA))
 })

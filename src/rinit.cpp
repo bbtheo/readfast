@@ -590,6 +590,9 @@ static SEXP read_body(void* data) {
   SEXP cols = PROTECT(Rf_allocVector(VECSXP, 1));
   PROTECT_INDEX ip;
   PROTECT_WITH_INDEX(cols, &ip);
+  SEXP old = R_NilValue;   // integers to be converted
+  PROTECT_INDEX io;
+  PROTECT_WITH_INDEX(old, &io);
   for (int pass = 0;; pass++) {
     if (pass == 6) Rf_error("internal error: column types did not settle");
     GUARD(pick_string_modes(s));
@@ -601,7 +604,8 @@ static SEXP read_body(void* data) {
     }
     uint64_t bytes = 0;
     for (size_t j = 0; j < e.cols.size(); j++) {
-      if (!e.cols[j].active) continue;
+      if (!e.cols[j].active || e.cols[j].dest) continue;
+      if (e.cols[j].old) REPROTECT(old = Rf_cons(VECTOR_ELT(cols, (R_xlen_t)j), old), io);
       bytes += e.nrow * (e.cols[j].type <= T_INT ? 4 : 8);
       SET_VECTOR_ELT(cols, (R_xlen_t)j, R_NilValue);   // drops the vector of an earlier pass
     }
@@ -612,8 +616,9 @@ static SEXP read_body(void* data) {
     }
     allocate(&s);   // whatever is still missing, or everything
     parse_pass(&s);
-    if (s.failed && s.c.stop) { UNPROTECT(2); return stopped(s); }
+    if (s.failed && s.c.stop) { UNPROTECT(3); return stopped(s); }
     if (s.failed) Rf_error("%s", message);
+    REPROTECT(old = R_NilValue, io);
     bool again = false;
     GUARD({
       for (size_t j = 0; j < e.cols.size(); j++) {
@@ -641,7 +646,7 @@ static SEXP read_body(void* data) {
     if (eager) {
       Eager q = {&s, R_NilValue, false, false};
       without_gc(make_eager_quietly, &q);
-      if (s.c.stop) { UNPROTECT(2); return stopped(s); }
+      if (s.c.stop) { UNPROTECT(3); return stopped(s); }
       if (!q.ok) Rf_error("R could not allocate memory for the strings.");
       PROTECT(q.fresh);
       if (q.many) R_gc();   // due anyway
@@ -689,7 +694,7 @@ static SEXP read_body(void* data) {
   SEXP rows = Rf_allocVector(INTSXP, (R_xlen_t)e.files.size());   // rows of each file
   SET_VECTOR_ELT(res, 3, rows);
   for (size_t i = 0; i < e.files.size(); i++) INTEGER(rows)[i] = (int)e.files[i].nrow;
-  UNPROTECT(5);
+  UNPROTECT(6);
   return res;
 }
 

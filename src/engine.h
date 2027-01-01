@@ -173,6 +173,9 @@ struct Col {
   bool active = true;    // parsed in the current pass
   bool late = false;     // text that the sample did not show as such everywhere
   void* dest = nullptr;
+  bool kept = false;     // values of the last pass, when the type was `from`, are still of use
+  Type from = T_NA;
+  const int32_t* old = nullptr;         // integers of the last pass, to be converted
   StrMode strmode = S_DICT;
   bool keep_lazy = false;               // S_BLOCK: leave the strings for later
   std::unique_ptr<LazyCol> lazy;
@@ -297,6 +300,9 @@ class Engine {
   std::mutex mu_;
   uint64_t err_row_ = UINT64_MAX;
   std::vector<std::unique_ptr<Worker>> workers_;
+  // For each chunk, a bit per column: whether some value did not fit the type, in this pass and
+  // in the last one. If a type turns out to be too narrow, the other chunks need not be read again.
+  std::vector<uint8_t> odd_, was_;
 
   const std::thread::id main_ = std::this_thread::get_id();
   std::chrono::steady_clock::time_point polled_ = std::chrono::steady_clock::now();
@@ -329,6 +335,7 @@ class Engine {
   void regularize(Worker& w, Fields* f, uint64_t row0);
   void read_delim(Worker& w, const Chunk& c, ChunkOut* o);
   void look(bool again);
+  void convert(Worker& w, size_t j, const Chunk& c, ChunkOut* o);
   Type infer_col(Worker& w, Col& c, const Fields& f, size_t j, size_t from, Type t);
   size_t typed(Type t, const Fields& f, size_t j, size_t from, bool lz, void* dest, Col* col);
   void strings(StrCol& s, const Fields& f, size_t j);
