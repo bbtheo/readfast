@@ -18,6 +18,11 @@ test_that("compressed files, connections, URLs and odd paths", {
   expect_identical(read_fast(file(p("f.csv"))), want)
   expect_identical(read_fast(textConnection(txt)), want)
   expect_identical(read_fast(paste0("file://", normalizePath(p("f.csv")))), want)
+  con <- file(p("f.csv")); expect_identical(readfast:::as_source(con)$temp, character())
+  expect_error(isOpen(con), "invalid connection")
+  expect_identical(readfast:::as_source(paste0("file://", normalizePath(p("f.csv"))))$temp, character())
+  expect_identical(read_fast(file(p("gz"))), want)
+  con <- file(p("f.csv"), "rb"); readBin(con, "raw", 4); expect_identical(names(read_fast(con)), c("V1", "V2")); close(con)
   expect_error(read_fast(p("nope.csv")), "does not exist")
   expect_error(read_fast(dir), "does not exist")
   if (nzchar(Sys.which("zip"))) {   # unpacked in a directory of its own, which has to go as well
@@ -152,10 +157,6 @@ test_that("bzip2 and zstd files that end too early are an error", {
     expect_identical(read_fast(z)$a, 1:200000)
     writeBin(c(whole, whole), z)
     expect_identical(nrow(read_fast(z, header = TRUE, col_types = "character")), 400001L)
-    for (n in c(1, 3, 10, 1000)) {   # the second part has only begun
-      writeBin(c(whole, whole[seq_len(n)]), z)
-      expect_error(read_fast(z), "damaged or incomplete", info = n)
-    }
     if (identical(open, bzfile)) {   # something else behind the data, which R warns about
       writeBin(c(whole, raw(20000)), z)
       expect_identical(suppressWarnings(read_fast(z))$a, 1:200000)
@@ -163,6 +164,7 @@ test_that("bzip2 and zstd files that end too early are an error", {
     for (n in c(5, 100, k %/% 2, k %/% 2 + 1, k - 5, k - 4, k - 1)) {
       writeBin(whole[seq_len(n)], z)
       expect_error(read_fast(z), "damaged or incomplete", info = n)
+      expect_error(read_fast(z, n_max = 1e6), "damaged or incomplete", info = n)
     }
   }
   expect_length(list.files(tempdir(), "^readfast-"), 0L)
@@ -174,4 +176,93 @@ test_that("a full disk is an error", {
   con <- rawConnection(charToRaw(strrep("a,b\n", 5000)))
   on.exit(close(con))
   expect_error(suppressWarnings(readfast:::copy_connection(con, "/dev/full")), "full")
+})
+
+test_that("gzip files are decompressed right, or not at all", {
+  n <- 60000L
+  plain <- tempfile(fileext = ".csv"); z <- tempfile(fileext = ".gz")
+  writeLines(c("a,b", paste0(1:n, ",", strrep("xy", 1:n %% 150L), 1:n * 7)), plain)
+  bytes <- readBin(plain, "raw", 1e8)
+  want <- read_fast(plain)
+  for (level in c(0, 1, 6, 9)) {   # 0: stored blocks
+    con <- gzfile(z, "wb", compression = level); writeBin(bytes, con); close(con)
+    expect_identical(read_fast(z), want, info = level)
+  }
+  good <- readBin(z, "raw", 1e8)
+  put <- function(x) { writeBin(x, z); z }
+  expect_identical(read_fast(put(c(good, raw(100)))), want)          # padding
+  con <- gzfile(z, "wb"); writeBin(charToRaw("1,x\n"), con); close(con)
+  two <- read_fast(put(c(good, readBin(z, "raw", 1e8))))              # two members
+  expect_identical(nrow(two), n + 1L)
+  k <- length(good)
+  for (m in c(5, 15, k %/% 3, k - 9, k - 1)) {
+    expect_error(read_fast(put(good[seq_len(m)])), "ends too early")
+    expect_error(read_fast(z, n_max = 1e6), "ends too early")
+  }
+  bad <- good; bad[k - 7] <- xor(bad[k - 7], as.raw(1)); expect_error(read_fast(put(bad)), "damaged")
+  put(good)
+  expect_identical(nrow(read_fast(c(z, plain, z, z), threads = 3)), 4L * n)
+  expect_error(read_fast(c(plain, put(bad), z), threads = 3), "damaged")
+  expect_length(list.files(tempdir(), "^readfast-"), 0L)
+  unlink(c(plain, z))
+})
+
+test_that("other R code that runs meanwhile does not change what is wrong with a gzip file", {
+  skip_if_not(capabilities("tcltk"))
+  skip_if_not(tryCatch(suppressWarnings(requireNamespace("tcltk", quietly = TRUE)), error = function(e) FALSE))
+  f <- tempfile(c("good", "bad"), fileext = ".gz")
+  on.exit(unlink(f))
+  for (i in f) { con <- gzfile(i, "wb"); writeLines(as.character(1:300000), con); close(con) }
+  b <- readBin(f[2], "raw", 1e7)
+  b[length(b) - 6] <- xor(b[length(b) - 6], as.raw(255))   # in the checksum
+  writeBin(b, f[2])
+  go <- TRUE
+  again <- function() if (go) {
+    try(rf("a,b\n1,2\n3\n"), silent = TRUE)   # another error
+    tcltk::tcl("after", 1L, again)
+  }
+  again()
+  got <- tryCatch(read_fast(f, header = FALSE, threads = 1), error = conditionMessage)
+  go <- FALSE
+  expect_match(got, "The compressed data are damaged", fixed = TRUE)
+})
+
+test_that("a stored block of a gzip file can follow a compressed one anywhere", {
+  x <- charToRaw(paste0("a\n", strrep("1234567\n", 90000)))
+  z <- tempfile(); con <- gzfile(z, "wb"); writeBin(x, con); close(con)
+  end <- utils::tail(readBin(z, "raw", 1e7), 8)   # checksum and size
+  two <- function(n) as.raw(c(n %% 256, n %/% 256))
+  stored <- function(x, last = FALSE) c(as.raw(last), two(length(x)), two(65535 - length(x)), x)
+  many <- function(x) unlist(lapply(seq(1, length(x), 65535), function(i) stored(x[i:min(length(x), i + 65534)])))
+  coded <- function(x) {   # a block with the fixed codes, for bytes below 144
+    bits <- c(0, 1, 0, vapply(as.integer(x) + 48L, function(b) b %/% 2^(7:0) %% 2, numeric(8)), rep(0, 7))
+    packBits(as.integer(c(bits, rep(0, -length(bits) %% 8))))
+  }
+  n <- 524288   # the size of the output buffer
+  for (from in n - 0:4) for (size in 1:4) {
+    at <- from + seq_len(size)
+    writeBin(c(as.raw(c(31, 139, 8, 0, 0, 0, 0, 0, 0, 3)), many(x[seq_len(from)]), coded(x[at]),
+               many(x[(from + size + 1):length(x)])[-1], stored(raw(), TRUE), end), z)   # [-1]: it began in the last byte
+    expect_identical(read_fast(z)$a, rep(1234567L, 90000), info = c(from, size))
+  }
+  unlink(z)
+})
+
+test_that("n_max reads only the top of a compressed file, with the same result", {
+  n <- 300000L                       # 9 MB, more than the first part
+  x <- paste0(1:n, ",\"", sprintf("%020d", 1:n), "\"")
+  x[150000] <- "150000,\"a \"\"b\"\"\n\nc\""
+  x[n] <- "last,\"z\""
+  plain <- tempfile(fileext = ".csv"); writeLines(c("a,b", x), plain)
+  z <- tempfile(fileext = ".gz"); con <- gzfile(z, "wb", compression = 1); writeBin(readBin(plain, "raw", 1e8), con); close(con)
+  for (k in c(0, 1, 10, 130000, 150000, 150001, 170000, n - 1, n, n + 5)) for (th in 1:2)
+    expect_identical(read_fast(z, n_max = k, threads = th), read_fast(plain, n_max = k, threads = th), info = k)
+  expect_error(read_fast(z, n_max = 5, col_select = "nope"), "no column")
+  writeLines(c("a,b", x[1:20], "7", x[-(1:20)]), plain)
+  con <- gzfile(z, "wb", compression = 1); writeBin(readBin(plain, "raw", 1e8), con); close(con)
+  why <- function(...) tryCatch(read_fast(...), error = conditionMessage)
+  expect_match(why(z, n_max = 21), "Row 21 has 1 field")
+  for (k in c(5, 20, 21, 1000)) expect_identical(why(z, n_max = k), why(plain, n_max = k))
+  expect_length(list.files(tempdir(), "^readfast-"), 0L)
+  unlink(c(plain, z))
 })

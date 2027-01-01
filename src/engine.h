@@ -45,6 +45,7 @@ struct Source {
   const char* mem = nullptr;
   uint64_t size = 0;
   uint64_t id = 0;          // tells whether a path still leads to the same file
+  mutable std::atomic<bool> ended{false};   // the last byte has been read
   bool open_file(const char* path);
   void close_file();
   void read(uint64_t off, char* dst, size_t n) const;  // throws Error
@@ -352,6 +353,7 @@ class Engine {
   int json_column(const std::string& raw);   // finds or adds the column for a key
   bool extend = true;               // JSON: keys missing from the sample become columns
   Type all_type = T_NA;             // JSON: the type the user wants for all columns, if any
+  bool ended() const { return src_.ended; }   // one file: was its last byte looked at?
   int nthreads(uint64_t bytes) const;
   bool int64(const Col& c) const { return opt.big == BIG_INT64 || (c.forced && c.type == T_I64); }
   bool json() const { return opt.format == F_JSON || opt.format == F_NDJSON; }
@@ -423,6 +425,10 @@ class Engine {
 
 uint64_t hash_bytes(const char* p, size_t n);
 char* unescape(const char* p, const char* e, char* out);   // JSON; out needs room for e - p + 8
+
+// Decompresses a gzip file of one or more members (inflate.cpp). get() returns the next input,
+// 0 at the end. put() takes the output in pieces and returns false to stop there.
+void gunzip(const std::function<size_t(char*, size_t)>& get, const std::function<bool(const char*, size_t)>& put);
 std::string format(const char* fmt, ...);
 
 }  // namespace rf

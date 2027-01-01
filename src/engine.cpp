@@ -115,6 +115,7 @@ void Buf::load(const Source& s, uint64_t at, size_t n, uint64_t start, char eol)
   avail = n;
   s.read(at - back, p - back, back + avail);
   eof = at + avail >= s.size;
+  if (eof) s.ended = true;
   pad(eol);
 }
 
@@ -124,6 +125,7 @@ void Buf::more(const Source& s, size_t n, char eol) {
   s.read(off + avail, p + avail, g);
   avail += g;
   eof = off + avail >= s.size;
+  if (eof) s.ended = true;
   pad(eol);
 }
 
