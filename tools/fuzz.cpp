@@ -43,7 +43,7 @@ static std::string run(const Texts& texts, size_t chunk, bool simd, int threads,
   Texts copy(texts);
   for (std::string& s : copy) s.shrink_to_fit();   // exact-size heap copies, so that overreads are caught
   Table t;
-  std::vector<std::vector<double>> mem;
+  std::vector<std::vector<double>> mem, old;
   Engine e;
   try {
     for (const std::string& s : copy) { e.files.emplace_back(); e.files.back().mem = s.data(); e.files.back().size = s.size(); }
@@ -54,8 +54,13 @@ static std::string run(const Texts& texts, size_t chunk, bool simd, int threads,
     if (force & 2) { e.opt.delim_auto = false; e.opt.header = 1; }
     if (force & 4) e.d.trim = false;
     e.detect(); e.count(); e.infer();
-    // The sample depends on the chunk size, so start from the narrowest type everywhere.
-    for (Col& c : e.cols) { if (!c.forced) c.type = force & 8 ? T_NA : (Type)c.cur.load(); c.active = c.type != T_SKIP; }
+    // The sample depends on the chunk size, so start from a type that is narrow enough.
+    int start = (int)(chunk / 64) + force;
+    for (Col& c : e.cols) {
+      const Type cur = (Type)c.cur.load(), t = (Type)(start++ % T_STR);
+      if (!c.forced) c.type = !(force & 8) ? cur : join(t, cur) == cur ? t : T_NA;
+      c.active = c.type != T_SKIP;
+    }
     for (int pass = 0; pass < 7; pass++) {
       t.resize(e.cols.size()); mem.resize(e.cols.size());
       for (size_t j = 0; j < e.cols.size(); j++) {
@@ -63,6 +68,8 @@ static std::string run(const Texts& texts, size_t chunk, bool simd, int threads,
         if (!c.active) continue;
         t[j].assign(e.nrow, "?");
         c.strmode = (j + (size_t)force) % 2 ? S_DICT : S_BLOCK;
+        if (c.dest) continue;       // converted where it is
+        if (c.old) old.push_back(std::move(mem[j]));
         mem[j].assign(e.nrow + 1, 0);
         c.dest = mem[j].data();
       }
@@ -91,7 +98,7 @@ static std::string run(const Texts& texts, size_t chunk, bool simd, int threads,
           }
           c.lazy.reset();
         } else for (uint64_t r = 0; r < e.nrow; r++)
-          t[j][r] = c.type <= T_INT ? format("%d", ((int32_t*)c.dest)[r]) : format("%a", ((double*)c.dest)[r]);
+          t[j][r] = c.type <= T_INT ? format("%d", ((int32_t*)c.dest)[r]) : format("%a", ((double*)c.dest)[r] + 0.0);
       }
       if (!e.settle()) break;
       if (pass == 6) return "did not settle";

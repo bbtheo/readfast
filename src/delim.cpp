@@ -828,11 +828,19 @@ Type Engine::infer_col(Worker& w, Col& c, const Fields& f, size_t j, size_t from
 }
 
 void Engine::read_delim(Worker& w, const Chunk& c, ChunkOut* o) {
-  Fields f = split(w, c, opt.chunk, true);
+  const size_t first = (size_t)(&c - chunks.data()) * ((cols.size() + 7) / 8);
+  const uint8_t* last = was_.empty() ? nullptr : &was_[first];
+  auto fit = [&](size_t i) { return last && cols[i].kept && !(last[i / 8] >> i % 8 & 1); };
+  auto odd = [&](size_t i) { odd_[first + i / 8] |= (uint8_t)(1 << i % 8); };
+  bool all = last;       // no new values in any column
+  for (size_t i = 0; all && i < cols.size(); i++) all = !cols[i].active || fit(i);
+  Fields f = {};
+  if (!all) f = split(w, c, opt.chunk, true);
   for (size_t i = 0; i < cols.size(); i++) {
     Col& k = cols[i];
     const size_t j = files[c.file].at(i);   // its place in this file
     if (!k.active) continue;
+    if (fit(i)) { convert(w, i, c, o); continue; }
     if (k.type == T_STR) {
       StrCol& s = w.str[i];
       s.begin(o->str.empty() ? nullptr : &o->str[i], k.lazy.get(), &mu_, c.row0, f.nrow);
@@ -843,9 +851,21 @@ void Engine::read_delim(Worker& w, const Chunk& c, ChunkOut* o) {
     char* dest = (char*)k.dest + c.row0 * (k.type <= T_INT ? 4 : 8);
     if (!k.forced) {
       Type cur = (Type)k.cur.load(std::memory_order_relaxed);
+      size_t r = 0;
+      if (k.type == T_NA) {   // fields that are missing in a text column too, so not a quoted "NA"
+        const uint32_t* ix = f.ix + j;
+        const bool cr = f.cr && j + 1 == cols.size();
+        for (; r < f.nrow; r++, ix += cols.size()) {
+          FIELD(ix)
+          if (s == e ? !d.empty_na : *s == d.quote || (d.trim && (*s == ' ' || e[-1] == ' ')) || !d.na.has(s, (size_t)(e - s))) break;
+          ((int32_t*)dest)[r] = NA.i;
+        }
+        if (r < f.nrow) odd(i);
+      }
       if (cur == T_STR) continue;
-      size_t r = cur == k.type ? typed(k.type, f, j, 0, false, dest, &k) : 0;
-      if (r < f.nrow) infer_col(w, k, f, j, r, k.type);
+      if (cur == k.type || k.type == T_NA || (k.type == T_INT && cur <= T_DBL) || k.type == T_I64 || k.type == T_DATE)
+        r = typed(k.type, f, j, r, false, dest, &k);
+      if (r < f.nrow) { odd(i); infer_col(w, k, f, j, r, k.type); }
       continue;
     }
     for (size_t r = 0; (r = typed(k.type, f, j, r, true, dest, &k)) < f.nrow; r++) {
