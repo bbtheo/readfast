@@ -358,7 +358,7 @@ class Engine {
   void parse(const std::function<void()>& meanwhile);
   void expand();                    // fills those, once dest and strings are set
   bool settle();                    // after parse(): true if another pass is needed
-  int json_column(const std::string& raw);   // finds or adds the column for a key
+  int json_column(const std::string& raw, bool add = true);   // the column for a key, or -1
   bool extend = true;               // JSON: keys missing from the sample become columns
   Type all_type = T_NA;             // JSON: the type the user wants for all columns, if any
   bool ended() const { return src_.ended; }   // one file: was its last byte looked at?
@@ -428,7 +428,7 @@ class Engine {
   void index_keys(Worker& w);
   bool merge_extra();
   std::unordered_map<std::string, int> keys_;   // raw key to column
-  bool escapes_ = false;                        // some keys are written with escapes
+  std::unordered_map<std::string, int> names_;  // the same without escapes
   std::vector<std::string> quoted_;             // raw key of each column, closing quote, padding
 };
 

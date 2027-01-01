@@ -311,19 +311,20 @@ const char* Engine::load_records(Worker& w, const Chunk& c, size_t span, const c
 }
 
 // ---- schema ----
-int Engine::json_column(const std::string& raw) {
+int Engine::json_column(const std::string& raw, bool add) {
   auto it = keys_.find(raw);
   if (it != keys_.end()) return it->second;
   const std::string padded = raw + std::string(8, '\0');
   std::string name(raw.size() + 8, '\0');
   name.resize((size_t)(unescape(padded.data(), padded.data() + raw.size(), &name[0]) - name.data()));
-  int j = -1;
-  escapes_ |= name != raw;     // then a column may have several spellings
-  for (size_t k = 0; escapes_ && k < cols.size() && j < 0; k++) if (cols[k].name == name) j = (int)k;
-  if (j < 0) {
-    j = (int)cols.size();
+  auto known = names_.find(name);   // perhaps by another spelling
+  const int j = known == names_.end() ? (int)cols.size() : known->second;
+  if (known == names_.end()) {
+    if (!add) return -1;
+    names_[name] = j;
     cols.emplace_back();
     cols.back().name = name;
+    if (all_type != T_NA) { cols.back().type = all_type; cols.back().forced = true; }
     quoted_.push_back(raw + "\"" + std::string(16, '\0'));
   }
   keys_[raw] = j;
@@ -452,7 +453,7 @@ void Engine::infer_json() {
 }
 
 bool Engine::merge_extra() {
-  if (!extend) return false;
+  bool again = false;
   std::vector<std::pair<uint64_t, std::string>> found;
   std::unordered_map<std::string, Type> type;
   for (auto& w : workers_)
@@ -465,18 +466,18 @@ bool Engine::merge_extra() {
   std::sort(found.begin(), found.end());
   for (auto& f : found) {
     if (keys_.count(f.second)) continue;
-    const size_t before = cols.size(), j = (size_t)json_column(f.second);
-    Col& c = cols[j];
-    if (j < before && c.type == T_SKIP) continue;   // another spelling of a column nobody wants
-    if (!c.forced && all_type != T_NA) { c.type = all_type; c.forced = true; }
+    const int j = json_column(f.second, extend);
+    if (j < 0) continue;   // nobody wants it
+    Col& c = cols[(size_t)j];
+    if (c.type == T_SKIP) { c.active = false; continue; }
     if (!c.forced) c.type = join(c.type, type[f.second]);
-    c.active = true;
+    c.active = again = true;
     c.dest = nullptr;    // the vector of an earlier pass is gone
     c.inexact = false;
     c.nbad = 0;
     c.bad_row = UINT64_MAX;
   }
-  return !found.empty();
+  return again;
 }
 
 // ---- reading ----
@@ -720,7 +721,7 @@ void Engine::read_json(Worker& w, const Chunk& c) {
           y->any = true;
           y->odd |= odd | !(y->fits >> kind & 1);
         }
-      } else if (extend) {
+      } else if (extend || memchr(k, '\\', (size_t)(key_end - k))) {   // or another spelling of a selected key
         const Type u = kind_type(Value{kind, s, z}, d.big_char);
         if (u == T_SKIP) { *bad = s; return false; }
         auto old = w.extra.emplace(std::string(k, key_end), Worker::Extra{u, all});
