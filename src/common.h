@@ -38,6 +38,7 @@ static const uint64_t MAX_EXACT = (uint64_t)1 << 53;  // largest contiguous inte
 inline uint64_t load8(const char* p) { uint64_t x; memcpy(&x, p, 8); return x; }
 inline uint32_t load4(const char* p) { uint32_t x; memcpy(&x, p, 4); return x; }
 inline uint16_t load2(const char* p) { uint16_t x; memcpy(&x, p, 2); return x; }
+__extension__ typedef unsigned __int128 u128;   // without the word, -pedantic warns
 
 // Values the workers need from R, copied once on the main thread.
 struct NaVals { int32_t i; double d; };
