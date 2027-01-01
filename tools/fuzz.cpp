@@ -12,26 +12,6 @@ namespace rf { const Kernels* K = &kernels_base; }
 using namespace rf;
 typedef std::vector<std::vector<std::string>> Table;
 
-struct Collect : Consumer {
-  Engine* e; Table* t; std::vector<std::vector<std::vector<std::string>>> dict;
-  bool consume(ChunkOut& c) override {
-    if (dict.size() <= (size_t)c.worker) dict.resize((size_t)c.worker + 1);
-    auto& d = dict[(size_t)c.worker];
-    d.resize(e->cols.size());
-    for (size_t j = 0; j < e->cols.size(); j++) {
-      Col& k = e->cols[j];
-      if (!k.active || k.type != T_STR || k.strmode != S_DICT) continue;
-      StrOut& s = c.str[j];
-      if (s.reset) d[j].clear();
-      size_t at = 0;
-      for (uint32_t n : s.ulen) { d[j].emplace_back(s.ubytes.data() + at, n); at += n; }
-      for (uint32_t r = 0; r < c.nrow; r++) (*t)[j][c.row0 + r] = s.codes[r] == NA_CODE ? "<NA>" : "s:" + d[j].at(s.codes[r]);
-    }
-    return true;
-  }
-  bool interrupted() override { return false; }
-};
-
 typedef std::vector<std::string> Texts;
 static const char* sentinel = nullptr;   // a second string that means missing
 
@@ -73,8 +53,19 @@ static std::string run(const Texts& texts, size_t chunk, bool simd, int threads,
         mem[j].assign(e.nrow + 1, 0);
         c.dest = mem[j].data();
       }
-      Collect k; k.e = &e; k.t = &t;
-      e.parse(&k);
+      DictCol::limit = force % 3 ? 2 : 60000;   // or so many strings that the column becomes text
+      e.parse([] {});
+      std::deque<std::string> made(1, "<NA>");   // in place of R strings
+      for (Col& c : e.cols) if (c.active && c.dict) {
+        c.strings.assign(1, &made[0]);
+        for (size_t k = 0; k < c.dict->size(); k++) {
+          uint32_t len;
+          const char* p = c.dict->text(k, &len);
+          made.push_back("s:" + std::string(p, len));
+          c.strings.push_back(&made.back());
+        }
+      }
+      e.expand();
       for (size_t j = 0; j < e.cols.size(); j++) {
         Col& c = e.cols[j];
         if (!c.active) continue;
@@ -96,6 +87,7 @@ static std::string run(const Texts& texts, size_t chunk, bool simd, int threads,
             }
             if (n != g.n) return "wrong number of grouped strings";
           }
+          if (c.strmode == S_DICT) for (uint64_t r = 0; r < e.nrow; r++) t[j][r] = *((std::string**)c.dest)[r];
           c.lazy.reset();
         } else for (uint64_t r = 0; r < e.nrow; r++)
           t[j][r] = c.type <= T_INT ? format("%d", ((int32_t*)c.dest)[r]) : format("%a", ((double*)c.dest)[r] + 0.0);

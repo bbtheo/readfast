@@ -1,5 +1,5 @@
 // The multithreaded reader. Nothing in here calls the R API; the glue in
-// rinit.cpp allocates the columns and interns strings through Consumer.
+// rinit.cpp allocates the columns and makes the strings.
 #ifndef READFAST_ENGINE_H
 #define READFAST_ENGINE_H
 #include "common.h"
@@ -20,7 +20,6 @@ namespace rf {
 static const size_t LEAD = 64;    // readable bytes in front of a chunk
 static const size_t PAD = 256;    // readable bytes behind it
 static const uint32_t NA_BIT = 0x80000000u;
-static const uint32_t NA_CODE = 0xffffffffu;
 
 struct Error {
   std::string msg;
@@ -109,30 +108,67 @@ struct LazyCol {
 };
 extern std::atomic<uint64_t> live_bytes;  // held by all LazyCol objects
 
-// S_DICT: few distinct values, sent to the main thread as codes into a dictionary.
+// S_DICT: few distinct values, kept once each in a DictCol.
 // S_BLOCK: many distinct values, kept as text in a LazyCol.
 enum StrMode : uint8_t { S_DICT, S_BLOCK };
 
-// What the main thread needs to turn one chunk of a dictionary column into R strings.
-struct StrOut {
-  bool reset = false;              // forget earlier codes of this worker
-  std::vector<uint32_t> codes;     // one per row
-  std::vector<uint32_t> ulen, ufirst;  // new dictionary entries: length and first row
-  std::vector<char> ubytes;
+// A row of a dictionary column is a number of 1, 2 or 4 bytes: 0 for a missing value, else k
+// for the k-th distinct string.
+struct Codes {
+  int width;
+  char* p;
+  Codes(uint64_t n, int width);
+  ~Codes() { free(p); }
+  Codes(const Codes&) = delete;
+  uint32_t at(uint64_t i) const {
+    return width == 1 ? (uint8_t)p[i] : width == 2 ? load2(p + 2 * i) : load4(p + 4 * i);
+  }
 };
 
-struct ChunkOut {
-  int worker = 0;
-  uint64_t row0 = 0;
-  uint32_t nrow = 0;
-  std::vector<StrOut> str;   // one per column (unused entries stay empty)
+// A string that a worker saw for the first time: its hash, place, length and row in the chunk.
+struct Entry { uint64_t h; uint32_t off, len, row; };
+
+// The dictionary and the codes of a column while it is read. The width can turn out too small
+// at any time, so there is an array for each, and memory is only used where they are written.
+// With more than `limit` distinct strings the column goes on as text, in a LazyCol.
+class StrCol;
+class DictCol {
+ public:
+  struct Piece { uint64_t row0; uint32_t nrow; int width; };
+  static size_t limit;
+  explicit DictCol(uint64_t n) : n_(n) {}
+  // Finds or adds n strings and appends their codes.
+  void merge(const Entry* e, size_t n, const char* text, uint64_t row0, std::vector<uint32_t>& codes);
+  void store(const uint32_t* codes, uint64_t row0, uint32_t nrow);
+  std::vector<Piece> pieces;                                        // one for each store()
+  bool full() const { return full_.load(std::memory_order_relaxed); }
+  std::unique_ptr<Codes> finish();                                  // after the last store()
+  void seal() { pool_.insert(pool_.end(), 32, 0); }                 // before write()
+  void write(const Piece& b, StrCol& to) const;
+  size_t size() const { return end_.size(); }
+  uint64_t row(size_t k) const { return row_[k]; }                  // one that has string k
+  const char* text(size_t k, uint32_t* len) const {
+    const uint64_t s = k ? end_[k - 1] : 0;
+    *len = (uint32_t)(end_[k] - s);
+    return pool_.data() + s;
+  }
+ private:
+  struct Slot { uint64_t h; uint32_t code; };
+  uint64_t n_;
+  std::atomic<bool> full_{false};
+  std::mutex mu_;
+  std::vector<Slot> tab_;
+  std::vector<uint64_t> end_, row_;
+  std::vector<char> pool_;
+  std::unique_ptr<Codes> part_[3];
+  int width_ = 1;
 };
 
 // Collects the strings of one column in one worker.
 class StrCol {
  public:
   StrMode mode = S_DICT;
-  void begin(StrOut* out, LazyCol* lazy, std::mutex* mu, uint64_t row0, uint32_t nrow);
+  void begin(DictCol* dict, LazyCol* lazy, std::mutex* mu, uint64_t row0, uint32_t nrow);
   void add(const char* p, uint32_t len);
   void add_na();
   void add_unescaped(const char* p, uint32_t len, char quote);  // collapses doubled quotes
@@ -140,17 +176,20 @@ class StrCol {
   void push(const char* buf, const uint32_t* at, uint32_t n, bool backslash);
   void end();
  private:
-  struct Slot { uint32_t h, code; };
-  struct Entry { uint32_t off, len; };
-  StrOut* out_ = nullptr;
+  // Up to 16 bytes are kept right here, with zeros behind them. For longer strings a is the
+  // hash and b the place in pool_.
+  struct Slot { uint64_t a, b; uint32_t len, code; };
+  DictCol* shared_ = nullptr;
   LazyCol* lazy_ = nullptr;
   std::mutex* mu_ = nullptr;
-  bool fresh_ = true;
   uint32_t r_ = 0, nrow_ = 0;
   uint64_t row0_ = 0;
-  // dictionary
+  // dictionary: the part of it that this worker has seen, with codes of its own. Those become
+  // the shared ones at the end of a chunk, so that workers seldom wait for each other.
+  std::vector<uint32_t> codes_, shared_code_;
   std::vector<Slot> tab_;
-  std::vector<Entry> dict_;
+  std::vector<Entry> fresh_;   // new in this chunk
+  std::vector<char> text_;
   std::vector<char> pool_;
   // blocks
   uint32_t* ends_ = nullptr;
@@ -160,7 +199,6 @@ class StrCol {
   char* arena_ = nullptr;
   size_t acap_ = 0, aused_ = 0, anext_ = 65536;
   std::vector<char> tmp_;
-  void grow_dict();
   void grow_bytes(size_t need);
   char* arena(size_t n);
 };
@@ -179,6 +217,8 @@ struct Col {
   StrMode strmode = S_DICT;
   bool keep_lazy = false;               // S_BLOCK: leave the strings for later
   std::unique_ptr<LazyCol> lazy;
+  std::unique_ptr<DictCol> dict;
+  std::vector<const void*> strings;     // S_DICT: the R string for each code
   std::atomic<uint8_t> cur{T_NA};       // widest type seen
   std::atomic<uint64_t> nbad{0}, bad_row{UINT64_MAX};
   std::atomic<bool> inexact{false};     // whole numbers above 2^53 stored as double
@@ -241,10 +281,9 @@ struct Chunk {
   uint32_t file;
 };
 
-struct Consumer {
-  virtual bool consume(ChunkOut& c) = 0;  // false: stop, R raised an error
+struct Watch {
   virtual bool interrupted() = 0;
-  virtual ~Consumer() {}
+  virtual ~Watch() {}
 };
 
 struct Worker {
@@ -290,12 +329,15 @@ class Engine {
   std::vector<Chunk> chunks;
   uint64_t nrow = 0;
   std::string err;
-  Consumer* watch = nullptr;        // asked now and then whether to stop
+  Watch* watch = nullptr;           // asked now and then whether to stop
 
   void detect();                    // dialect, header, names
   void count();                     // rows per chunk
   void infer();                     // column types from a sample
-  void parse(Consumer* c);          // fill the active columns
+  // Fills the active columns, except those with a dictionary. The calling thread first runs
+  // `meanwhile`, while the others work.
+  void parse(const std::function<void()>& meanwhile);
+  void expand();                    // fills those, once dest and strings are set
   bool settle();                    // after parse(): true if another pass is needed
   int json_column(const std::string& raw);   // finds or adds the column for a key
   bool extend = true;               // JSON: keys missing from the sample become columns
@@ -348,9 +390,9 @@ class Engine {
   void unclosed(const File& f);
   Fields split(Worker& w, const Chunk& c, size_t span, bool known, bool fix = true);
   void regularize(Worker& w, Fields* f, uint64_t row0);
-  void read_delim(Worker& w, const Chunk& c, ChunkOut* o);
+  void read_delim(Worker& w, const Chunk& c);
   void look(bool again);
-  void convert(Worker& w, size_t j, const Chunk& c, ChunkOut* o);
+  void convert(Worker& w, size_t j, const Chunk& c);
   Type infer_col(Worker& w, Col& c, const Fields& f, size_t j, size_t from, Type t);
   size_t typed(Type t, const Fields& f, size_t j, size_t from, bool lz, void* dest, Col* col);
   void strings(StrCol& s, const Fields& f, size_t j);
@@ -359,7 +401,7 @@ class Engine {
   bool detect_json(const char* p, size_t n, bool eof, File* f);   // false: needs a longer sample
   void count_json();
   void infer_json();
-  void read_json(Worker& w, const Chunk& c, ChunkOut* o);
+  void read_json(Worker& w, const Chunk& c);
   const char* load_records(Worker& w, const Chunk& c, size_t span, const char** stop = nullptr);
   void index_keys(Worker& w);
   bool merge_extra();

@@ -827,7 +827,7 @@ Type Engine::infer_col(Worker& w, Col& c, const Fields& f, size_t j, size_t from
   return t;
 }
 
-void Engine::read_delim(Worker& w, const Chunk& c, ChunkOut* o) {
+void Engine::read_delim(Worker& w, const Chunk& c) {
   const size_t first = (size_t)(&c - chunks.data()) * ((cols.size() + 7) / 8);
   const uint8_t* last = was_.empty() ? nullptr : &was_[first];
   auto fit = [&](size_t i) { return last && cols[i].kept && !(last[i / 8] >> i % 8 & 1); };
@@ -840,10 +840,10 @@ void Engine::read_delim(Worker& w, const Chunk& c, ChunkOut* o) {
     Col& k = cols[i];
     const size_t j = files[c.file].at(i);   // its place in this file
     if (!k.active) continue;
-    if (fit(i)) { convert(w, i, c, o); continue; }
+    if (fit(i)) { convert(w, i, c); continue; }
     if (k.type == T_STR) {
       StrCol& s = w.str[i];
-      s.begin(o->str.empty() ? nullptr : &o->str[i], k.lazy.get(), &mu_, c.row0, f.nrow);
+      s.begin(k.dict.get(), k.lazy.get(), &mu_, c.row0, f.nrow);
       strings(s, f, j);
       s.end();
       continue;

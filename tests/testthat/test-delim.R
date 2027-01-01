@@ -515,6 +515,33 @@ test_that("how a text column is stored does not depend on the number of threads"
   expect_identical(lazy, rep(lazy[1], 5))
 })
 
+test_that("a dictionary column with too many distinct strings goes on as text", {
+  skip_on_cran()
+  # the sample shows one new string in ten
+  x <- paste0("code", seq_len(700000) %% 10)
+  i <- seq(10, 700000, 10)
+  x[i] <- paste0("a longer string with number ", i)
+  x[c(5, 699995)] <- NA
+  x[c(6, 699996)] <- ""
+  f <- tempfile(fileext = ".csv")
+  on.exit(unlink(f))
+  writeLines(c("n,x", paste0(seq_along(x), ",", ifelse(is.na(x), "NA", x))), f)
+  for (lazy in c(TRUE, FALSE)) for (n in c(1, 4)) {
+    r <- read_fast(f, lazy = lazy, threads = n, na = "NA")
+    expect_identical(r$x, x)
+    expect_identical(r$n, seq_along(x))
+  }
+})
+
+test_that("text that turns out to differ is rewritten by more threads than read it", {
+  ids <- do.call(paste0, expand.grid(c(letters, LETTERS), c(letters, LETTERS), c(letters, LETTERS)))
+  x <- unlist(lapply(0:15, function(i) c(rep("aaa", 400), rep_len(ids[i * 7000 + 1:7000], 15984))))
+  txt <- charToRaw(paste0(x, "\n", collapse = ""))
+  old <- options(readfast.chunk = 65536L)
+  on.exit(options(old))
+  for (i in 1:10) expect_identical(read_fast(txt, format = "lines", threads = 6)[[1]][], x)
+})
+
 test_that("of several bad rows the first is reported", {
   x <- rep("1234567,1234567", 65536)
   x[c(8190, 8196)] <- "1234567"   # the end of one piece of the file and the start of the next
