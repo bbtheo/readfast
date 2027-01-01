@@ -868,7 +868,7 @@ size_t Engine::typed(Type t, const Fields& f, size_t j, size_t from, bool lz, vo
       if (d.empty_na) return from + K->bools(f.buf, ix, stride, n - from, cr, d, true, (int32_t*)dest + from);
       for (; r < n; r++, ix += stride) {
         FIELD(ix)
-        const bool blank = s == e && !d.empty_na;
+        const bool blank = !d.empty_na && (s == e || (d.trim && std::count(s, e, ' ') == e - s));
         if (!is_na(s, e, d)) return r;
         if (blank && col && !col->blank) col->blank = true;
         ((int32_t*)dest)[r] = NA.i;

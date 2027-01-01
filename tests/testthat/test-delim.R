@@ -612,6 +612,21 @@ test_that("of several bad rows the first is reported", {
   for (i in 1:50) expect_error(read_fast(txt, header = FALSE, threads = 4), "Row 8190 ")
 })
 
+test_that("a column of fields with only spaces is text if blanks are not missing", {
+  everywhere(expect_identical(rf("a,b\n1, \n2, \n", na = "NA")$b, c("", "")))
+})
+
+test_that("if blanks are not missing, the type does not depend on where the first value is", {
+  n <- 3000
+  read <- function(x) rf(c("a,b\n", paste0(x, ",1\n")), na = "NA")$a
+  everywhere({
+    expect_identical(read(c(rep("", n), "5", rep("", n))), c(rep(NA, n), 5L, rep(NA, n)))
+    expect_identical(read(c(rep("", n), "2024-01-31", rep("", n)))[n + 1:2], as.Date(c("2024-01-31", NA)))
+    expect_identical(read(c(rep("", n), "x", rep("", n))), c(rep("", n), "x", rep("", n)))
+    expect_identical(read(rep("", n)), rep("", n))
+  })
+})
+
 test_that("a column that is empty but for one remark is read by several threads", {
   x <- replace(character(150000), 70001, "a remark")   # ThreadSanitizer saw a race here
   txt <- charToRaw(paste0("id,note,x\n", paste0(seq_along(x), ",", x, ",7\n", collapse = "")))
