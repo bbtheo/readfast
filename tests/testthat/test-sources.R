@@ -195,7 +195,7 @@ test_that("gzip files are decompressed right, or not at all", {
   two <- read_fast(put(c(good, readBin(z, "raw", 1e8))))              # two members
   expect_identical(nrow(two), n + 1L)
   k <- length(good)
-  for (m in c(5, 15, k %/% 3, k - 9, k - 1)) {
+  for (m in c(2, 5, 15, k %/% 3, k - 9, k - 1)) {
     expect_error(read_fast(put(good[seq_len(m)])), "ends too early")
     expect_error(read_fast(z, n_max = 1e6), "ends too early")
   }

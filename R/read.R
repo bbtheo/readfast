@@ -115,10 +115,19 @@ read_fast <- function(file, format = c("auto", "delim", "json", "ndjson", "lines
       stop("`file_col` must be a column name, or NULL.", call. = FALSE)
     if (!is.character(file)) stop("`file_col` needs `file` to be paths or URLs.", call. = FALSE)
   }
-  src <- as_sources(file, opts$threads, if (fill) Inf else n_max)   # fill looks at every row
-  if (length(src$temp)) on.exit(unlink(src$temp, recursive = TRUE), add = TRUE)
-  res <- if (!is.null(src$more)) read_top(src, opts)
-  if (is.null(res)) res <- .Call(C_rf_read, src$data, opts, FALSE)
+  # Most files can be read as they are. Finding that out is part of reading them, so just try.
+  res <- FALSE
+  if (is.character(file) && length(file) && !anyNA(file)) {
+    path <- enc2native(path.expand(file))
+    names(path) <- file
+    res <- .Call(C_rf_read, path, opts, FALSE, TRUE)
+  }
+  if (isFALSE(res)) {   # compressed, empty, a pipe, a URL, a connection, not there, or not valid
+    src <- as_sources(file, opts$threads, if (fill) Inf else n_max)   # fill looks at every row
+    if (length(src$temp)) on.exit(unlink(src$temp, recursive = TRUE), add = TRUE)
+    res <- if (!is.null(src$more)) read_top(src, opts)
+    if (is.null(res)) res <- .Call(C_rf_read, src$data, opts, FALSE, FALSE)
+  }
   if (is.null(res)) go_on_interrupt()
   for (w in res[[3L]]) warning(w, call. = FALSE)
   out <- res[[1L]]
@@ -184,7 +193,7 @@ read_fast_schema <- function(file, ...) {
   opts <- do.call(make_opts, unname(o[known]))
   src <- as_sources(file, opts$threads)
   on.exit(unlink(src$temp, recursive = TRUE), add = TRUE)
-  r <- .Call(C_rf_read, src$data, opts, TRUE)
+  r <- .Call(C_rf_read, src$data, opts, TRUE, FALSE)
   if (is.null(r)) go_on_interrupt()
   structure(list(name = r[[1L]], type = r[[2L]]), class = "data.frame",   # data.frame() is slow
             row.names = .set_row_names(length(r[[1L]])), rows = r[[3L]], format = r[[4L]],
@@ -300,7 +309,7 @@ read_top <- function(src, opts) {
   opts$partial <- TRUE
   size <- 5242880   # more than the reader looks at before it checks n_max
   while (!src$more(size)) {
-    res <- tryCatch(.Call(C_rf_read, src$data, opts, FALSE), error = function(e) NA)
+    res <- tryCatch(.Call(C_rf_read, src$data, opts, FALSE, FALSE), error = function(e) NA)
     if (is.null(res)) go_on_interrupt()
     if (is.list(res)) return(res)
     if (is.character(res)) stop(res, call. = FALSE)   # a time limit
@@ -451,6 +460,7 @@ as_source <- function(file, n_max = Inf, name = file) {
 # `name`: how to call the files in messages. Stops once there are `limit` bytes.
 gunzip <- function(from, to, name, threads = 1L, limit = Inf) {
   bad <- .Call(C_rf_gunzip, from, to, threads, limit)
+  if (isFALSE(bad)) go_on_interrupt()
   if (!is.null(bad)) stop(name[[bad[[2L]]]], ": ", bad[[1L]], call. = FALSE)
 }
 

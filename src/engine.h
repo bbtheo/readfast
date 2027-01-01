@@ -46,6 +46,7 @@ struct Source {
   uint64_t size = 0;
   uint64_t id = 0;          // tells whether a path still leads to the same file
   mutable std::atomic<bool> ended{false};   // the last byte has been read
+  static bool plain(const char* path);   // a regular file with something in it?
   bool open_file(const char* path);
   void close_file();
   void read(uint64_t off, char* dst, size_t n) const;  // throws Error
@@ -261,6 +262,7 @@ struct Options {
   BigInt big = BIG_DOUBLE;
   int threads = 1;
   size_t chunk = 131072;
+  bool probe = false;       // stop at files that need the help of R, such as compressed ones
 };
 
 enum QMode : uint8_t { Q_NONE, Q_FAST, Q_ODD };   // how to deal with quotes
@@ -275,6 +277,8 @@ struct File {
   uint64_t row0 = 0, nrow = 0;
   size_t chunk0 = 0, nchunk = 0;
   Format format = F_AUTO;
+  bool counted = false;       // `count` holds the rows of the whole file, which is one chunk
+  Count count;
   bool array = false;         // JSON: the records are inside [ ]
   std::vector<uint32_t> pos;  // where column j is, if the order differs from the first file
   size_t at(size_t j) const { return j < pos.size() ? pos[j] : j; }
@@ -401,7 +405,8 @@ class Engine {
   void detect_first(Worker& w, uint32_t file);
   void detect_other(Worker& w, uint32_t file, uint32_t first);
   void unclosed(const File& f);
-  Fields split(Worker& w, const Chunk& c, size_t span, bool known, bool fix = true);
+  void count_small(const Buf& b, File& f);
+  Fields split(Worker& w, const Chunk& c, size_t span, bool known);
   void regularize(Worker& w, Fields* f, uint64_t row0);
   void read_delim(Worker& w, const Chunk& c);
   void look(bool again);
@@ -423,6 +428,7 @@ class Engine {
   std::vector<std::string> quoted_;             // raw key of each column, closing quote, padding
 };
 
+int file_kind(const char* p, size_t n);   // from the first bytes: 1 plain, 2 compressed, 3 zip, 4 gzip
 uint64_t hash_bytes(const char* p, size_t n);
 char* unescape(const char* p, const char* e, char* out);   // JSON; out needs room for e - p + 8
 

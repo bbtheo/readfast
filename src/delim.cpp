@@ -150,7 +150,10 @@ static const char* line_end(const char* p, const char* e, const Dialect& d, bool
 // Returns where a file starts, after a byte order mark, skipped lines and comment lines.
 uint64_t Engine::top(const Source& s, Buf& b, bool first) {
   uint64_t at = 0;
-  b.load(s, 0, 4096, 0, '\n');
+  // A small file is read whole, so that its rows can be counted before it is closed.
+  const bool whole = !first && s.size <= opt.chunk && !json() && opt.n_max >= MAX_EXACT;
+  b.load(s, 0, whole ? opt.chunk : 4096, 0, '\n');
+  if (opt.probe && file_kind(b.p, b.avail) != 1) throw Error{"not a plain file"};
   if (b.avail >= 3 && !memcmp(b.p, "\xef\xbb\xbf", 3)) at = 3;
   else if (b.avail >= 2 && (!memcmp(b.p, "\xff\xfe", 2) || !memcmp(b.p, "\xfe\xff", 2)))
     throw Error{"The file is UTF-16. Convert it to UTF-8 first, for example with iconv()."};
@@ -225,9 +228,19 @@ void Engine::detect() {
     if (!cols.empty() || files[i].start < files[i].size) break;
   }
   d.na.read_values(d.dec);
+  if (i < n) count_small(w.buf, files[i]);
   std::vector<uint32_t> rest;
   for (uint32_t k = i + 1; k < n; k++) rest.push_back(k);
-  if (!rest.empty()) each_file(rest, [&](Worker& v, uint32_t k) { detect_other(v, k, i); });
+  if (!rest.empty()) each_file(rest, [&](Worker& v, uint32_t k) { detect_other(v, k, i); count_small(v.buf, files[k]); });
+}
+
+// Counts the rows of a file that is in the buffer from its first row to its end.
+void Engine::count_small(const Buf& b, File& f) {
+  if (json() || opt.fill || d.eol != '\n' || !b.eof || f.start < b.off || f.start >= f.size || f.size > opt.chunk) return;
+  const char* p = b.p + (f.start - b.off);
+  if (p[-1] != d.eol) return;
+  K->count(p, (size_t)(f.size - f.start), d, cols.size() > 1, &f.count);
+  f.counted = !f.count.nul && !f.count.any_quote;   // else the usual way, which reports or untangles it
 }
 
 void Engine::detect_other(Worker& w, uint32_t file, uint32_t first) {
@@ -460,7 +473,8 @@ void Engine::count() {
   const bool skip = cols.size() > 1;
   std::vector<Piece> piece(chunks.size());
   uint8_t st = 0;
-  size_t i = 0, n = chunks.size();
+  size_t i = 0, n = chunks.size(), known = 0;
+  for (const File& f : files) if (f.counted) { piece[f.chunk0].n = f.count; known++; }
   // With n_max, stop reading once there are enough rows. But fill needs to see all of them.
   const size_t batch = opt.n_max == UINT64_MAX || opt.fill ? n : std::max<size_t>(1, 32 * 131072 / std::max<size_t>(C, 131072));
   Tally all = {};
@@ -472,8 +486,9 @@ void Engine::count() {
   };
   for (size_t b0 = 0; b0 < n && (rows < opt.n_max || opt.fill); b0 += batch) {
     size_t b1 = std::min(n, b0 + batch);
-    each_chunk(b0, b1, [&](Worker& w, size_t k) {
+    if (known < n) each_chunk(b0, b1, [&](Worker& w, size_t k) {
       const Chunk& c = chunks[k];
+      if (files[c.file].counted) return;
       Piece& x = piece[k];
       const size_t len = load(w, c);
       const char* p = w.buf.p;
@@ -568,7 +583,7 @@ void Engine::unclosed(const File& f) {
 }
 
 // Finds the separators of all rows that start in the first `span` bytes of a chunk.
-Fields Engine::split(Worker& w, const Chunk& c, size_t span, bool known, bool fix) {
+Fields Engine::split(Worker& w, const Chunk& c, size_t span, bool known) {
   const Source& src = open(w, c.file);
   const File& file = files[c.file];
   const size_t ce = (size_t)std::min<uint64_t>(span, src.size - c.off);
@@ -621,7 +636,6 @@ Fields Engine::split(Worker& w, const Chunk& c, size_t span, bool known, bool fi
   }
   f.ix = ix;
   f.end = end;
-  if (!fix) { f.nrow = 0; return f; }
 
   const size_t ncol = cols.size(), n = (size_t)(end - ix);
   size_t rows = n / ncol;

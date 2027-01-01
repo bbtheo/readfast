@@ -11,6 +11,8 @@
 #endif
 #ifdef _WIN32
 #include <windows.h>
+#include <sys/types.h>
+#include <sys/stat.h>
 #else
 #include <cerrno>
 #include <fcntl.h>
@@ -31,6 +33,13 @@ std::string format(const char* fmt, ...) {
   return b;
 }
 
+int file_kind(const char* p, size_t n) {
+  static const struct { size_t n; const char* s; int kind; } magic[] = {
+      {2, "\x1f\x8b", 4}, {3, "BZh", 2}, {5, "\xfd" "7zXZ", 2}, {4, "\x28\xb5\x2f\xfd", 2}, {4, "PK\x03\x04", 3}};
+  for (auto& m : magic) if (n >= m.n && !memcmp(p, m.s, m.n)) return m.kind;
+  return 1;
+}
+
 // ---- input ----
 #ifdef _WIN32
 bool Source::open_file(const char* path) {
@@ -44,6 +53,10 @@ bool Source::open_file(const char* path) {
   size = (uint64_t)n.QuadPart;
   id = ((uint64_t)t.dwHighDateTime << 32 | t.dwLowDateTime) | 1;
   return true;
+}
+bool Source::plain(const char* path) {
+  struct _stat64 st;
+  return _stat64(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG && st.st_size > 0;
 }
 void Source::close_file() { if (handle) CloseHandle((HANDLE)handle); handle = nullptr; }
 static size_t read_some(const Source& s, uint64_t off, char* dst, size_t n) {
@@ -64,6 +77,10 @@ bool Source::open_file(const char* path) {
   size = (uint64_t)st.st_size;
   id = (((uint64_t)st.st_ino * 0x9e3779b97f4a7c15ULL) ^ (uint64_t)st.st_mtime) | 1;
   return true;
+}
+bool Source::plain(const char* path) {   // opening a pipe just to look would disturb its writer
+  struct stat st;
+  return stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
 }
 void Source::close_file() { if (fd >= 0) close(fd); fd = -1; }
 static size_t read_some(const Source& s, uint64_t off, char* dst, size_t n) {
@@ -673,6 +690,7 @@ const Source& Engine::open(Worker& w, uint32_t file) {
   now = UINT32_MAX;
   if (f.mem) { s.mem = f.mem; s.size = f.size; }
   else {
+    if (opt.probe && !f.id && !Source::plain(f.path.c_str())) throw Error{"not a plain file"};
     if (!s.open_file(f.path.c_str())) throw Error{one ? "Cannot open file: " + f.path : "Cannot open the file."};
     if (!f.id) { f.id = s.id; f.size = s.size; }   // the first time only one thread does this
     if (s.id != f.id || s.size != f.size) throw Error{"The file changed while it was being read."};

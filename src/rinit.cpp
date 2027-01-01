@@ -304,7 +304,7 @@ struct State {
   Engine e;
   RWatch c;
   SEXP file, opts, out;
-  bool schema, partial = false;   // partial: only the top of the file is there
+  bool schema, probe, partial = false;   // partial: only the top of the file is there
   std::vector<std::string> select, tnames, warn;
   std::vector<int> ttypes;
   bool failed, large;   // large: worth a garbage collection first
@@ -382,7 +382,7 @@ static void apply_types(State& s) {
 
 static void prepare(State& s) {
   Engine& e = s.e;
-  e.detect();
+  if (!s.probe) e.detect();
   if (s.partial && e.json()) return;   // needs all of it
   const bool late = e.json() || e.opt.fill;   // the columns are not all known before counting
   if (!late) apply_types(s);
@@ -611,8 +611,15 @@ static SEXP read_body(void* data) {
     for (R_xlen_t i = 0; i < XLENGTH(ty); i++) s.ttypes.push_back(INTEGER(ty)[i]);
     for (R_xlen_t i = 0; i < XLENGTH(tn); i++) s.tnames.push_back(CHAR(STRING_ELT(tn, i)));
     s.partial = Rf_asLogical(get(o, "partial")) == TRUE;
-    try { prepare(s); } catch (const Error&) { if (!s.c.stop) throw; }
   });
+  if (s.probe) {   // the caller deals with whatever is wrong here
+    bool ok = true;
+    e.opt.probe = true;
+    try { e.detect(); } catch (...) { ok = false; }
+    if (!ok && !s.c.stop) return Rf_ScalarLogical(FALSE);
+    e.opt.probe = false;
+  }
+  GUARD(try { if (!s.c.stop) prepare(s); } catch (const Error&) { if (!s.c.stop) throw; });
   if (s.c.stop) return stopped(s);
   // Only the top of the file is there. If its end was not reached, the rest makes no difference.
   if (s.partial && e.json()) return Rf_ScalarLogical(FALSE);
@@ -765,12 +772,13 @@ static SEXP read_body(void* data) {
 
 static void read_done(void* data) { delete (State*)data; }
 
-extern "C" SEXP rf_read(SEXP file, SEXP opts, SEXP schema) {
+extern "C" SEXP rf_read(SEXP file, SEXP opts, SEXP schema, SEXP probe) {
   State* s = new (std::nothrow) State;
   if (!s) Rf_error("Out of memory.");
   s->file = file;
   s->opts = opts;
   s->schema = Rf_asLogical(schema) == TRUE;
+  s->probe = Rf_asLogical(probe) == TRUE;
   s->failed = false;
   return R_ExecWithCleanup(read_body, s, read_done, s);
 }
@@ -820,8 +828,6 @@ extern "C" SEXP rf_cores() {
 // such as a pipe; 1 a file to read as it is; 2 a compressed file; 3 a zip archive; 4 a
 // gzip file.
 extern "C" SEXP rf_kind(SEXP paths) {
-  static const struct { size_t n; const char* s; int kind; } magic[] = {
-      {3, "\x1f\x8b\x08", 4}, {3, "BZh", 2}, {5, "\xfd" "7zXZ", 2}, {4, "\x28\xb5\x2f\xfd", 2}, {4, "PK\x03\x04", 3}};
   SEXP r = PROTECT(Rf_allocVector(INTSXP, XLENGTH(paths)));
   for (R_xlen_t i = 0; i < XLENGTH(paths); i++) {
     const char* f = Rf_translateChar(STRING_ELT(paths, i));
@@ -840,17 +846,14 @@ extern "C" SEXP rf_kind(SEXP paths) {
       n = fread(b, 1, sizeof b, h);
       fclose(h);
     }
-    int kind = n > 0;
-    for (auto& m : magic) if (n >= m.n && !memcmp(b, m.s, m.n)) kind = m.kind;
-    INTEGER(r)[i] = kind;
+    INTEGER(r)[i] = n ? file_kind(b, n) : 0;
   }
   UNPROTECT(1);
   return r;
 }
 
 // Decompresses gzip files to the given paths, several at the same time. Returns NULL, or what
-// went wrong and with which file.
-static bool interrupt_waiting() { return !R_ToplevelExec([](void*) { R_CheckUserInterrupt(); }, nullptr); }
+// went wrong and with which file. FALSE if the user wants to stop.
 static void gunzip_file(const char* from, const char* to, double most, const std::atomic<bool>& stop) {
   struct Files {
     FILE *in, *out;
@@ -880,6 +883,8 @@ extern "C" SEXP rf_gunzip(SEXP from, SEXP to, SEXP threads, SEXP limit) {
   }
   size_t bad = n;
   char why[2048] = "";   // R code may run while this waits, and use `message`
+  RWatch watch;
+  bool halt = false;
   GUARD({
     std::atomic<size_t> next{0};
     std::atomic<bool> stop{false};
@@ -909,16 +914,16 @@ extern "C" SEXP rf_gunzip(SEXP from, SEXP to, SEXP threads, SEXP limit) {
       catch (...) { std::lock_guard<std::mutex> g(mu); running--; break; }
     }
     if (pool.empty()) { running = 1; work(); }
-    bool halt = false;
     for (std::unique_lock<std::mutex> l(mu); running;) {
       done.wait_for(l, std::chrono::milliseconds(100), [&] { return !running; });
       l.unlock();
-      if (!halt && interrupt_waiting()) stop = halt = true;
+      if (!halt && watch.interrupted()) stop = halt = true;
       l.lock();
     }
     for (auto& t : pool) t.join();
-    if (halt) throw Error{"Reading was interrupted."};
   });
+  if (halt && *watch.why) Rf_error("%s", watch.why);
+  if (halt) return Rf_ScalarLogical(FALSE);
   if (bad == n) return R_NilValue;
   SEXP r = PROTECT(Rf_allocVector(VECSXP, 2));
   SET_VECTOR_ELT(r, 0, Rf_mkString(why));
@@ -984,7 +989,7 @@ extern "C" SEXP rf_is_lazy(SEXP x) {
 }
 
 extern "C" void attribute_visible R_init_readfast(DllInfo* dll) {
-  static const R_CallMethodDef calls[] = {{"rf_read", (DL_FUNC)&rf_read, 3},
+  static const R_CallMethodDef calls[] = {{"rf_read", (DL_FUNC)&rf_read, 4},
                                           {"rf_simd", (DL_FUNC)&rf_simd, 1},
                                           {"rf_many", (DL_FUNC)&rf_many, 1},
                                           {"rf_cores", (DL_FUNC)&rf_cores, 0},
