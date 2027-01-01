@@ -539,7 +539,7 @@ void Engine::read_json(Worker& w, const Chunk& c) {
     slot[j] = Slot{k.type, (Type)k.cur.load(), k.active, k.forced, k.active && number, false, false, (uint8_t)fits, nullptr, w.at.data()};
     if (!k.active) continue;
     slot[j].at = w.at.data() + stride * used++;
-    if (k.type == T_STR) w.str[j].begin(k.dict.get(), k.lazy.get(), &mu_, c.row0, c.nrow);
+    if (k.type == T_STR) w.str[j].begin(k.dict.get(), k.lazy.get(), c.row0, c.nrow);
     else slot[j].dest = (char*)k.dest + c.row0 * (k.type <= T_INT ? 4 : 8);
   }
   auto clear = [&](uint32_t* at) { for (uint32_t i = 0; i < 2 * rows; i += 2) { at[i] = 0; at[i + 1] = 1; } };
