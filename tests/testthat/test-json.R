@@ -68,3 +68,33 @@ test_that("cut off and misplaced records are errors, not lost rows", {
   everywhere(expect_identical(rf('{"a":1}\n{"a":2},\n\n {"a":3} \r\n'), data.frame(a = 1:3)))
   everywhere(expect_identical(rf('{"a":1} {"a":2}\n{"a":3}'), data.frame(a = 1:3)))
 })
+
+test_that("late keys keep to the types that were asked for, however they are spelled", {
+  n <- 60000
+  x <- sprintf("{\"i\":%d,\"s\":\"v%d\"}", seq_len(n), seq_len(n) %% 7)
+  x[n - 100] <- "{\"\\u0069\":0.5,\"\\u0073\":\"q\",\"late\":1}"
+  for (th in c(1, 3)) {
+    d <- rf(paste0(x, "\n"), threads = th)
+    expect_identical(d$i, replace(as.numeric(seq_len(n)), n - 100, 0.5))
+    expect_identical(d$s[n - (101:99)], c("v0", "q", "v2"))
+    expect_identical(vapply(rf(paste0(x, "\n"), threads = th, col_types = "character"), class, ""),
+                     c(i = "character", s = "character", late = "character"))
+  }
+  expect_identical(rf("{\"a\":1}\n", col_types = "guess")$a, 1L)
+  expect_identical(rf("{\"\\u0061\":1}\n{\"a\":2}\n"), data.frame(a = 1:2))
+})
+
+test_that("lines of blanks are not records", {
+  x <- sprintf("{\"a\":%d}", 1:30)
+  x[c(10, 11, 30)] <- c("  ", "\t\r", " ")
+  everywhere({
+    expect_identical(rf(paste0(x, "\n")), data.frame(a = c(1:9, 12:29)))
+    expect_identical(rf(paste(c(" {\"a\":1}", " {\"a\":2}"), collapse = "\n"), format = "ndjson"), data.frame(a = 1:2))
+  })
+})
+
+test_that("NUL bytes in JSON are an error when reading", {
+  x <- csv(sprintf("{\"a\":\"text %d\"}\n", 1:20000))
+  x[which(x == charToRaw("x"))[9000]] <- as.raw(0)
+  expect_error(read_fast(x), "NUL byte")
+})

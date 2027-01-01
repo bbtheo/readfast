@@ -351,8 +351,8 @@ static void apply_types(State& s) {
     size_t j;
     if (!s.tnames.empty() && !s.tnames[k].empty()) j = (size_t)find(s.tnames[k]);
     else if (s.ttypes.size() == 1) {
-      if (s.ttypes[0] == T_NA) break;   // "guess"
-      for (Col& c : e.cols) { c.type = (Type)s.ttypes[0]; c.forced = true; }
+      e.all_type = (Type)s.ttypes[0];
+      if (e.all_type != T_NA) for (Col& c : e.cols) { c.type = e.all_type; c.forced = true; }
       break;
     } else {
       if (s.ttypes.size() != e.cols.size())

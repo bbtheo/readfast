@@ -263,6 +263,7 @@ class Engine {
   bool settle();                    // after parse(): true if another pass is needed
   int json_column(const std::string& raw);   // finds or adds the column for a key
   bool extend = true;               // JSON: keys missing from the sample become columns
+  Type all_type = T_NA;             // JSON: the type the user wants for all columns, if any
   int nthreads(uint64_t bytes) const;
   void fill_columns();              // fill = TRUE: columns that only later rows have
   bool int64(const Col& c) const { return opt.big == BIG_INT64 || (c.forced && c.type == T_I64); }
@@ -323,6 +324,7 @@ class Engine {
   const char* load_records(Worker& w, const Chunk& c, size_t span);
   bool merge_extra();
   std::unordered_map<std::string, int> keys_;   // raw key to column
+  bool escapes_ = false;                        // some keys are written with escapes
   std::vector<std::string> quoted_;             // raw key of each column, closing quote, padding
 };
 

@@ -208,6 +208,26 @@ static bool guess_inside(const char* p, size_t len) {
   return false;
 }
 
+// How many of the lines that start in the first len bytes have nothing but white space. Empty
+// lines do not count: K->count() has left those out.
+static size_t blank_lines(Buf& b, const Source& s, size_t len) {
+  size_t n = 0, i = 0;
+  auto next = [&](size_t k) {   // start of the line after the one with byte k
+    const char* q = (const char*)memchr(b.p + k, '\n', len - k);
+    return q ? (size_t)(q - b.p) + 1 : len;
+  };
+  for (i = b.p[-1] == '\n' ? 0 : next(0); i < len; i = i < len ? next(i) : i) {
+    size_t k = i;
+    for (;; k++) {
+      if (k >= b.avail && !b.eof) b.more(s, b.avail + 16384, '\n');   // a very long run of blanks
+      if (b.p[k] != ' ' && b.p[k] != '\t' && b.p[k] != '\r') break;
+    }
+    n += b.p[k] == '\n' && k > i && !(k == i + 1 && b.p[i] == '\r');
+    i = k;
+  }
+  return n;
+}
+
 void Engine::count_json() {
   const size_t C = opt.chunk, n = chunks.size();
   std::vector<Count> cnt(n);
@@ -221,7 +241,14 @@ void Engine::count_json() {
     w.buf.load(s, c.off, C + 64, f.start, '\n');
     const char* p = w.buf.p;
     const size_t len = std::min(C, w.buf.avail);
-    if (f.format == F_NDJSON) { K->count(p, len, d, true, &cnt[i]); return; }
+    const bool lines = f.format == F_NDJSON;
+    if (lines) K->count(p, len, d, true, &cnt[i]);
+    if (lines ? cnt[i].nul : memchr(p, 0, len) != nullptr)
+      throw Error{format("There is a NUL byte near byte %llu.", (unsigned long long)c.off)};
+    if (lines) {
+      if (cnt[i].indent) cnt[i].rows[0] -= blank_lines(w.buf, s, len);
+      return;
+    }
     size_t back = (size_t)std::min<uint64_t>(LEAD, c.off - f.start), k = 0;
     while (k < back && p[-1 - (ptrdiff_t)k] == '\\') k++;
     if (k == LEAD) {   // a very long run of backslashes
@@ -287,7 +314,8 @@ int Engine::json_column(const std::string& raw) {
   std::string name;
   unescape(raw.data(), raw.data() + raw.size(), name);
   int j = -1;
-  for (size_t k = 0; k < cols.size() && j < 0 && name != raw; k++) if (cols[k].name == name) j = (int)k;
+  escapes_ |= name != raw;     // then a column may have several spellings
+  for (size_t k = 0; escapes_ && k < cols.size() && j < 0; k++) if (cols[k].name == name) j = (int)k;
   if (j < 0) {
     j = (int)cols.size();
     cols.emplace_back();
@@ -432,11 +460,16 @@ bool Engine::merge_extra() {
   std::sort(found.begin(), found.end());
   for (auto& f : found) {
     if (keys_.count(f.second)) continue;
-    size_t before = cols.size();
-    Col& c = cols[(size_t)json_column(f.second)];
-    if (cols.size() > before) c.type = T_NA;
-    c.type = join(c.type, type[f.second]);
+    const size_t before = cols.size(), j = (size_t)json_column(f.second);
+    Col& c = cols[j];
+    if (j < before && c.type == T_SKIP) continue;   // another spelling of a column nobody wants
+    if (!c.forced && all_type != T_NA) { c.type = all_type; c.forced = true; }
+    if (!c.forced) c.type = join(c.type, type[f.second]);
     c.active = true;
+    c.dest = nullptr;    // the vector of an earlier pass is gone
+    c.inexact = false;
+    c.nbad = 0;
+    c.bad_row = UINT64_MAX;
   }
   return !found.empty();
 }
