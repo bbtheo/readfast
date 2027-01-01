@@ -462,6 +462,7 @@ size_t Engine::count_slow(Worker& w, File& f, uint64_t limit) {
   const size_t to = f.chunk0 + f.nchunk;
   for (; i < to && n < limit; i++) {
     Chunk& c = chunks[i];
+    poll();
     b.load(s, c.off, opt.chunk + 64, f.start, d.eol);
     size_t len = std::min(opt.chunk, b.avail);
     c.state = st;
@@ -631,6 +632,7 @@ void Engine::widths() {
     uint8_t st = 0;
     size_t nf = 1, most = 1;
     for (size_t j = f.chunk0; j < f.chunk0 + f.nchunk; j++) {
+      poll();
       b.load(s, chunks[j].off, opt.chunk + 64, f.start, d.eol);
       for (const char *p = b.p, *e = p + std::min(opt.chunk, b.avail); p < e; p++) {
         int k = step(p, d, st);

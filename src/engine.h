@@ -4,12 +4,14 @@
 #define READFAST_ENGINE_H
 #include "common.h"
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -252,6 +254,7 @@ class Engine {
   std::vector<Chunk> chunks;
   uint64_t nrow = 0;
   std::string err;
+  Consumer* watch = nullptr;        // asked now and then whether to stop
 
   void detect();                    // dialect, header, names
   void count();                     // rows per chunk
@@ -277,6 +280,9 @@ class Engine {
   uint64_t err_row_ = UINT64_MAX;
   std::vector<std::unique_ptr<Worker>> workers_;
 
+  const std::thread::id main_ = std::this_thread::get_id();
+  std::chrono::steady_clock::time_point polled_ = std::chrono::steady_clock::now();
+  void poll();              // for every chunk: throws if the user wants to stop
   void fail(const std::string& m, uint64_t row = 0);
   void check();
   template <class F> void run(int threads, F f);
