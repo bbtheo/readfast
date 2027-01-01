@@ -135,3 +135,24 @@ test_that("file_col tells where each row came from", {
   expect_error(read_fast_lines(f, file_col = "src"), "vector")
   expect_identical(read_fast_lines(f[2]), character())
 })
+
+test_that("Ctrl-C and time limits get through", {
+  skip_on_os("windows")
+  skip_on_cran()
+  heard <- tryCatch({ tools::pskill(Sys.getpid(), tools::SIGINT); Sys.sleep(1); FALSE }, interrupt = function(e) TRUE)
+  skip_if_not(heard, "SIGINT is ignored, as in background jobs of a script")
+  f <- tempfile()
+  on.exit({ unlink(f); setTimeLimit() })
+  writeBin(charToRaw(strrep("1,2.5,abc,2024-01-31\n", 5e5)), f)
+  files <- rep(f, 100)
+  for (wait in c(0.1, 0.5)) {
+    got <- tryCatch({
+      system(sprintf("(sleep %g; kill -INT %d) &", wait, Sys.getpid()))
+      for (i in 1:20) try(read_fast(files, threads = 1, col_select = "V1"), silent = TRUE)
+      "nothing"
+    }, interrupt = function(e) "interrupt")
+    expect_identical(got, "interrupt")
+  }
+  setTimeLimit(elapsed = 0.2)
+  expect_error(for (i in 1:20) read_fast(files, threads = 1, col_select = "V1"), "time limit")
+})

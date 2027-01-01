@@ -79,7 +79,7 @@ struct Making {
   const SEXP *to, *list;   // strings in row order, and in the order they are made
   R_xlen_t* k;             // position in list
   int ncol;
-  bool can_stop;
+  Consumer* watch;         // if not null, asked now and then whether to stop
 };
 
 static bool regroup(LazyCol* L, SEXP to, uint64_t total) {
@@ -113,7 +113,7 @@ static void make_grouped(const Making& m) {
     }
     if ((g + 1) % Grouped::PER_SEG == 0) {
       for (int j = 0; j < m.ncol; j++) m.col[j]->grouped->drop(g / Grouped::PER_SEG);
-      if (m.can_stop) R_CheckUserInterrupt();
+      if (m.watch && m.watch->interrupted()) return;
     }
   }
 }
@@ -137,7 +137,7 @@ static SEXP lazy_all(SEXP x) {
     R_set_altrep_data2(x, list);
     R_SetExternalPtrProtected(R_altrep_data1(x), c);
     R_xlen_t k = 0;
-    make_grouped(Making{&L, &c, &list, &k, 1, false});
+    make_grouped(Making{&L, &c, &list, &k, 1, nullptr});
   } else {
     make_in_order(L, c);
   }
@@ -221,7 +221,6 @@ static void without_gc(void (*f)(void*), void* data) {   // no R error may leave
 }
 
 // ---- reading ----
-struct State;
 struct RConsumer : Consumer {
   Engine* e = nullptr;
   std::vector<SEXP> vec;                              // dictionary columns
@@ -229,8 +228,27 @@ struct RConsumer : Consumer {
   cetype_t enc = CE_UTF8;
   ChunkOut* now = nullptr;
 
-  static void check(void*) { R_CheckUserInterrupt(); }
-  bool interrupted() override { return !R_ToplevelExec(check, nullptr); }
+  // R_CheckUserInterrupt() ends in an interrupt, or in an error at a time limit. The caller of
+  // read_fast() should get the same once everything is cleaned up.
+  bool stop = false;
+  char why[256] = "";        // message of the error
+  static SEXP check(void*) { R_CheckUserInterrupt(); return R_NilValue; }
+  static SEXP caught(SEXP cond, void* data) {
+    RConsumer& c = *(RConsumer*)data;
+    c.stop = true;
+    if (Rf_inherits(cond, "error") && TYPEOF(cond) == VECSXP && XLENGTH(cond) && Rf_isString(VECTOR_ELT(cond, 0)) && XLENGTH(VECTOR_ELT(cond, 0)))
+      snprintf(c.why, sizeof c.why, "%s", Rf_translateChar(STRING_ELT(VECTOR_ELT(cond, 0), 0)));
+    return R_NilValue;
+  }
+  static void ask(void* data) {
+    SEXP conds = PROTECT(Rf_allocVector(STRSXP, 2));
+    SET_STRING_ELT(conds, 0, Rf_mkChar("interrupt"));
+    SET_STRING_ELT(conds, 1, Rf_mkChar("error"));
+    R_tryCatch(check, nullptr, conds, caught, data, nullptr, nullptr);
+    UNPROTECT(1);
+  }
+  // A collection looks for interrupts as well, so one may come before R_tryCatch() is ready.
+  bool interrupted() override { return stop = !R_ToplevelExec(ask, this) || stop; }
 
   static void intern(void* data) {
     RConsumer& c = *(RConsumer*)data;
@@ -264,7 +282,9 @@ struct RConsumer : Consumer {
       m.resize(m.size() + o.str[j].ulen.size());
     }
     now = &o;
-    return R_ToplevelExec(intern, this);
+    if (R_ToplevelExec(intern, this)) return true;
+    stop = R_ToplevelExec(intern, this);   // works now: it was an interrupt during a collection, not a lack of memory
+    return false;
   }
 };
 
@@ -420,12 +440,16 @@ static void make_eager(void* data) {
     UNPROTECT(1);
     i++;
   }
-  if (m) make_grouped(Making{col, to, list, k, m, true});
+  if (m) make_grouped(Making{col, to, list, k, m, &q.s->c});
   q.many = m > 0;
   UNPROTECT(1);
 }
 static void make_eager_quietly(void* data) { ((Eager*)data)->ok = R_ToplevelExec(make_eager, data); }
 
+static SEXP stopped(const State& s) {   // NULL: R code goes on with the interrupt
+  if (*s.c.why) Rf_error("%s", s.c.why);
+  return R_NilValue;
+}
 static SEXP read_body(void* data) {
   State& s = *(State*)data;
   Engine& e = s.e;
@@ -469,6 +493,7 @@ static SEXP read_body(void* data) {
   e.opt.threads = Rf_asInteger(get(o, "threads"));
   e.opt.chunk = (size_t)Rf_asInteger(get(o, "chunk"));
   s.c.e = &e;
+  e.watch = &s.c;
   s.c.enc = e.opt.latin1 ? CE_LATIN1 : CE_UTF8;
   SEXP na = get(o, "na"), sel = get(o, "select"), ty = get(o, "types"), tn = get(o, "type_names");
   GUARD({
@@ -483,8 +508,9 @@ static SEXP read_body(void* data) {
     for (R_xlen_t i = 0; i < XLENGTH(sel); i++) s.select.push_back(CHAR(STRING_ELT(sel, i)));
     for (R_xlen_t i = 0; i < XLENGTH(ty); i++) s.ttypes.push_back(INTEGER(ty)[i]);
     for (R_xlen_t i = 0; i < XLENGTH(tn); i++) s.tnames.push_back(CHAR(STRING_ELT(tn, i)));
-    prepare(s);
+    try { prepare(s); } catch (const Error&) { if (!s.c.stop) throw; }
   });
+  if (s.c.stop) return stopped(s);
 
   if (s.schema) {
     R_xlen_t n = (R_xlen_t)e.cols.size();
@@ -532,6 +558,7 @@ static SEXP read_body(void* data) {
     }
     allocate(&s);   // whatever is still missing, or everything
     parse_pass(&s);
+    if (s.failed && s.c.stop) { UNPROTECT(2); return stopped(s); }
     if (s.failed) Rf_error("%s", message);
     bool again = false;
     GUARD({
@@ -560,7 +587,8 @@ static SEXP read_body(void* data) {
     if (eager) {
       Eager q = {&s, R_NilValue, false, false};
       without_gc(make_eager_quietly, &q);
-      if (!q.ok) Rf_error("Reading was interrupted, or R could not allocate memory for the strings.");
+      if (s.c.stop) { UNPROTECT(2); return stopped(s); }
+      if (!q.ok) Rf_error("R could not allocate memory for the strings.");
       PROTECT(q.fresh);
       if (q.many) R_gc();   // due anyway
       for (size_t j = 0, i = 0; j < e.cols.size(); j++) {

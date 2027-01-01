@@ -118,6 +118,7 @@ read_fast <- function(file, format = c("auto", "delim", "json", "ndjson", "lines
   src <- as_sources(file)
   if (length(src$temp)) on.exit(unlink(src$temp), add = TRUE)
   res <- .Call(C_rf_read, src$data, opts, FALSE)
+  if (is.null(res)) go_on_interrupt()
   for (w in res[[3L]]) warning(w, call. = FALSE)
   out <- res[[1L]]
   if (!is.null(col_select)) {
@@ -182,8 +183,15 @@ read_fast_schema <- function(file, ...) {
   src <- as_sources(file)
   on.exit(unlink(src$temp), add = TRUE)
   r <- .Call(C_rf_read, src$data, do.call(make_opts, unname(o[known])), TRUE)
+  if (is.null(r)) go_on_interrupt()
   structure(data.frame(name = r[[1L]], type = r[[2L]]), rows = r[[3L]], format = r[[4L]],
             delim = if (r[[4L]] == "delim") r[[5L]])
+}
+
+# The user pressed Ctrl-C while C++ code was running. Not an error: try() must not hide it.
+go_on_interrupt <- function() {
+  signalCondition(structure(class = c("interrupt", "condition"), list(message = "", call = NULL)))
+  for (r in computeRestarts()) if (r[[1L]] %in% c("browser", "tryRestart", "abort")) invokeRestart(r)   # as R itself does
 }
 
 type_codes <- c(guess = 0L, logical = 1L, integer = 2L, integer64 = 3L, double = 4L,

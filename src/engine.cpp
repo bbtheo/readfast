@@ -396,6 +396,13 @@ void Engine::fail(const std::string& m, uint64_t row) {
   if (err.empty() || row < err_row_) { err = m; err_row_ = row; }
   stop_ = true;
 }
+void Engine::poll() {
+  if (!watch || std::this_thread::get_id() != main_) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (now - polled_ < std::chrono::milliseconds(50)) return;
+  polled_ = now;
+  if (watch->interrupted()) throw Error{"Reading was interrupted."};
+}
 void Engine::check() { if (stop_) throw Error{err}; }
 
 int Engine::nthreads(uint64_t bytes) const {
@@ -461,7 +468,7 @@ void Engine::each_chunk(size_t from, size_t to, const std::function<void(Worker&
   // This work is light, so a thread needs more of it to be worth starting.
   run(nthreads((uint64_t)(to - from) * opt.chunk / 4), [&](int id) {
     for (size_t i; !stop_ && (i = next++) < to;)
-      named(chunks[i].file, [&] { f(*workers_[(size_t)id], i); });
+      named(chunks[i].file, [&] { poll(); f(*workers_[(size_t)id], i); });
   });
 }
 
@@ -568,10 +575,6 @@ void Engine::parse(Consumer* cons) {
   };
 
   auto main = [&] {
-    unsigned tick = 0;
-    auto poll = [&] {
-      if (cons->interrupted()) fail("Reading was interrupted.");
-    };
     auto drain = [&](bool wait) -> bool {   // handles one waiting chunk
       ChunkOut* o;
       {
@@ -589,7 +592,7 @@ void Engine::parse(Consumer* cons) {
       return true;
     };
     while (!stop_) {
-      if (++tick % 16 == 0) poll();
+      poll();
       if (eager && T > 1 && drain(false)) continue;
       size_t i = next++;
       if (i >= chunks.size()) break;
