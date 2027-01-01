@@ -1,6 +1,7 @@
 // The only file that talks to R: arguments in, columns out, and the lazy string class.
 #include "engine.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
@@ -303,7 +304,7 @@ struct State {
   Engine e;
   RWatch c;
   SEXP file, opts, out;
-  bool schema;
+  bool schema, partial = false;   // partial: only the top of the file is there
   std::vector<std::string> select, tnames, warn;
   std::vector<int> ttypes;
   bool failed, large;   // large: worth a garbage collection first
@@ -382,6 +383,7 @@ static void apply_types(State& s) {
 static void prepare(State& s) {
   Engine& e = s.e;
   e.detect();
+  if (s.partial && e.json()) return;   // needs all of it
   const bool late = e.json() || e.opt.fill;   // the columns are not all known before counting
   if (!late) apply_types(s);
   e.count();
@@ -547,7 +549,10 @@ static void make_eager(void* data) {
 static void make_eager_quietly(void* data) { ((Eager*)data)->ok = R_ToplevelExec(make_eager, data); }
 
 static SEXP stopped(const State& s) {   // NULL: R code goes on with the interrupt
-  if (*s.c.why) Rf_error("%s", s.c.why);
+  if (*s.c.why) {
+    if (s.partial) return Rf_mkString(s.c.why);   // errors lead to another attempt there
+    Rf_error("%s", s.c.why);
+  }
   return R_NilValue;
 }
 static SEXP read_body(void* data) {
@@ -605,9 +610,13 @@ static SEXP read_body(void* data) {
     for (R_xlen_t i = 0; i < XLENGTH(sel); i++) s.select.push_back(CHAR(STRING_ELT(sel, i)));
     for (R_xlen_t i = 0; i < XLENGTH(ty); i++) s.ttypes.push_back(INTEGER(ty)[i]);
     for (R_xlen_t i = 0; i < XLENGTH(tn); i++) s.tnames.push_back(CHAR(STRING_ELT(tn, i)));
+    s.partial = Rf_asLogical(get(o, "partial")) == TRUE;
     try { prepare(s); } catch (const Error&) { if (!s.c.stop) throw; }
   });
   if (s.c.stop) return stopped(s);
+  // Only the top of the file is there. If its end was not reached, the rest makes no difference.
+  if (s.partial && e.json()) return Rf_ScalarLogical(FALSE);
+  if (s.partial && e.ended()) return Rf_ScalarLogical(NA_LOGICAL);
 
   if (s.schema) {
     R_xlen_t n = (R_xlen_t)e.cols.size();
@@ -716,6 +725,8 @@ static SEXP read_body(void* data) {
     if (!again) break;
   }
 
+  if (s.partial && e.ended()) { UNPROTECT(3); return Rf_ScalarLogical(NA_LOGICAL); }
+
   // Drop skipped columns, add names and classes.
   R_xlen_t keep = 0;
   for (Col& c : e.cols) keep += c.type != T_SKIP;
@@ -806,10 +817,11 @@ extern "C" SEXP rf_cores() {
   return Rf_ScalarInteger(n);
 }
 // What each path leads to: NA nothing, or a directory; 0 an empty file, or one without a size,
-// such as a pipe; 1 a file to read as it is; 2 a compressed file; 3 a zip archive.
+// such as a pipe; 1 a file to read as it is; 2 a compressed file; 3 a zip archive; 4 a
+// gzip file.
 extern "C" SEXP rf_kind(SEXP paths) {
   static const struct { size_t n; const char* s; int kind; } magic[] = {
-      {2, "\x1f\x8b", 2}, {3, "BZh", 2}, {5, "\xfd" "7zXZ", 2}, {4, "\x28\xb5\x2f\xfd", 2}, {4, "PK\x03\x04", 3}};
+      {3, "\x1f\x8b\x08", 4}, {3, "BZh", 2}, {5, "\xfd" "7zXZ", 2}, {4, "\x28\xb5\x2f\xfd", 2}, {4, "PK\x03\x04", 3}};
   SEXP r = PROTECT(Rf_allocVector(INTSXP, XLENGTH(paths)));
   for (R_xlen_t i = 0; i < XLENGTH(paths); i++) {
     const char* f = Rf_translateChar(STRING_ELT(paths, i));
@@ -832,6 +844,85 @@ extern "C" SEXP rf_kind(SEXP paths) {
     for (auto& m : magic) if (n >= m.n && !memcmp(b, m.s, m.n)) kind = m.kind;
     INTEGER(r)[i] = kind;
   }
+  UNPROTECT(1);
+  return r;
+}
+
+// Decompresses gzip files to the given paths, several at the same time. Returns NULL, or what
+// went wrong and with which file.
+static bool interrupt_waiting() { return !R_ToplevelExec([](void*) { R_CheckUserInterrupt(); }, nullptr); }
+static void gunzip_file(const char* from, const char* to, double most, const std::atomic<bool>& stop) {
+  struct Files {
+    FILE *in, *out;
+    ~Files() { if (in) fclose(in); if (out) fclose(out); }
+  } f = {fopen(from, "rb"), fopen(to, "wb")};
+  if (!f.in) throw Error{"Cannot open the file."};
+  if (!f.out) throw Error{"Cannot write to the temporary directory."};
+  setvbuf(f.in, nullptr, _IONBF, 0);
+  setvbuf(f.out, nullptr, _IONBF, 0);
+  gunzip([&](char* p, size_t n) {
+           const size_t g = fread(p, 1, n, f.in);
+           if (g < n && ferror(f.in)) throw Error{"The file could not be read."};
+           return g;
+         },
+         [&](const char* p, size_t n) {
+           if (fwrite(p, 1, n, f.out) != n) throw Error{"Cannot write to the temporary directory. It may be full."};
+           return !stop && (most -= (double)n) > 0;
+         });
+}
+extern "C" SEXP rf_gunzip(SEXP from, SEXP to, SEXP threads, SEXP limit) {
+  const double most = Rf_asReal(limit);
+  const size_t n = (size_t)XLENGTH(from);
+  const char** path = (const char**)R_alloc(2 * n, sizeof(char*));
+  for (size_t i = 0; i < n; i++) {
+    path[i] = Rf_translateChar(STRING_ELT(from, (R_xlen_t)i));
+    path[n + i] = Rf_translateChar(STRING_ELT(to, (R_xlen_t)i));
+  }
+  size_t bad = n;
+  char why[2048] = "";   // R code may run while this waits, and use `message`
+  GUARD({
+    std::atomic<size_t> next{0};
+    std::atomic<bool> stop{false};
+    std::mutex mu;
+    std::condition_variable done;
+    size_t running = 0;
+    auto work = [&] {
+      for (size_t i; !stop && (i = next++) < n;) {
+        std::string what;
+        try { gunzip_file(path[i], path[n + i], most, stop); continue; }
+        catch (const Error& e) { what = e.msg; }
+        catch (const std::exception& e) { what = e.what(); }
+        std::lock_guard<std::mutex> g(mu);
+        if (i < bad) { bad = i; snprintf(why, sizeof why, "%s", what.c_str()); }
+        stop = true;
+      }
+      std::lock_guard<std::mutex> g(mu);
+      running--;
+      done.notify_all();
+    };
+    std::vector<std::thread> pool;
+    const size_t want = std::min(n, (size_t)std::max(1, Rf_asInteger(threads)));
+    pool.reserve(want);
+    for (size_t t = 0; t < want; t++) {
+      { std::lock_guard<std::mutex> g(mu); running++; }
+      try { pool.emplace_back(work); }
+      catch (...) { std::lock_guard<std::mutex> g(mu); running--; break; }
+    }
+    if (pool.empty()) { running = 1; work(); }
+    bool halt = false;
+    for (std::unique_lock<std::mutex> l(mu); running;) {
+      done.wait_for(l, std::chrono::milliseconds(100), [&] { return !running; });
+      l.unlock();
+      if (!halt && interrupt_waiting()) stop = halt = true;
+      l.lock();
+    }
+    for (auto& t : pool) t.join();
+    if (halt) throw Error{"Reading was interrupted."};
+  });
+  if (bad == n) return R_NilValue;
+  SEXP r = PROTECT(Rf_allocVector(VECSXP, 2));
+  SET_VECTOR_ELT(r, 0, Rf_mkString(why));
+  SET_VECTOR_ELT(r, 1, Rf_ScalarInteger((int)bad + 1));
   UNPROTECT(1);
   return r;
 }
@@ -898,6 +989,7 @@ extern "C" void attribute_visible R_init_readfast(DllInfo* dll) {
                                           {"rf_many", (DL_FUNC)&rf_many, 1},
                                           {"rf_cores", (DL_FUNC)&rf_cores, 0},
                                           {"rf_kind", (DL_FUNC)&rf_kind, 1},
+                                          {"rf_gunzip", (DL_FUNC)&rf_gunzip, 4},
                                           {"rf_full_size", (DL_FUNC)&rf_full_size, 1},
                                           {"rf_is_lazy", (DL_FUNC)&rf_is_lazy, 1},
                                           {nullptr, nullptr, 0}};

@@ -115,9 +115,10 @@ read_fast <- function(file, format = c("auto", "delim", "json", "ndjson", "lines
       stop("`file_col` must be a column name, or NULL.", call. = FALSE)
     if (!is.character(file)) stop("`file_col` needs `file` to be paths or URLs.", call. = FALSE)
   }
-  src <- as_sources(file)
+  src <- as_sources(file, opts$threads, if (fill) Inf else n_max)   # fill looks at every row
   if (length(src$temp)) on.exit(unlink(src$temp, recursive = TRUE), add = TRUE)
-  res <- .Call(C_rf_read, src$data, opts, FALSE)
+  res <- if (!is.null(src$more)) read_top(src, opts)
+  if (is.null(res)) res <- .Call(C_rf_read, src$data, opts, FALSE)
   if (is.null(res)) go_on_interrupt()
   for (w in res[[3L]]) warning(w, call. = FALSE)
   out <- res[[1L]]
@@ -180,9 +181,10 @@ read_fast_schema <- function(file, ...) {
   o <- lapply(formals(read_fast)[known], eval)
   o[c("format", "bigint", "encoding")] <- lapply(o[c("format", "bigint", "encoding")], `[`, 1L)
   o[names(args)] <- args
-  src <- as_sources(file)
+  opts <- do.call(make_opts, unname(o[known]))
+  src <- as_sources(file, opts$threads)
   on.exit(unlink(src$temp, recursive = TRUE), add = TRUE)
-  r <- .Call(C_rf_read, src$data, do.call(make_opts, unname(o[known])), TRUE)
+  r <- .Call(C_rf_read, src$data, opts, TRUE)
   if (is.null(r)) go_on_interrupt()
   structure(list(name = r[[1L]], type = r[[2L]]), class = "data.frame",   # data.frame() is slow
             row.names = .set_row_names(length(r[[1L]])), rows = r[[3L]], format = r[[4L]],
@@ -272,7 +274,8 @@ all_opts <- function(format, delim, header, col_types, col_select, na, quote, de
     n_max = min(as.double(n_max), 2^53), fill = fill, trim = trim, lazy = lazy,
     bigint = match(bigint, c("double", "integer64", "character")) - 1L,
     latin1 = encoding == "latin1", threads = max(1L, as.integer(threads)),
-    chunk = as.integer(getOption("readfast.chunk", 131072L)) %/% 64L * 64L
+    chunk = as.integer(getOption("readfast.chunk", 131072L)) %/% 64L * 64L,
+    partial = FALSE
   )
   if (encoding == "latin1") {   # these are compared byte by byte with what is in the file
     text <- c("type_names", "select", "na", "comment")
@@ -289,17 +292,56 @@ usual_opts <- all_opts("auto", NULL, NA, NULL, NULL, c("", "NA"), "\"", NULL, 0,
                        TRUE, TRUE, "double", "UTF-8", 1L)
 usual_opts$chunk <- 131072L   # not what the option says while the package is being built
 
-# Returns the paths or raw vector to read, and temporary files to delete afterwards.
-as_sources <- function(file) {
-  if (!is.character(file) || length(file) < 2L) return(as_source(file))
+# Decompresses only as much as n_max rows need. C_rf_read returns NA if it came to the end of
+# what there is, and FALSE if it needs all. After NA, and after an error, there is a new attempt
+# with more of the file. Returns NULL if all of it is needed.
+read_top <- function(src, opts) {
+  if (!is.null(src$con)) on.exit(close(src$con))
+  opts$partial <- TRUE
+  size <- 5242880   # more than the reader looks at before it checks n_max
+  while (!src$more(size)) {
+    res <- tryCatch(.Call(C_rf_read, src$data, opts, FALSE), error = function(e) NA)
+    if (is.null(res)) go_on_interrupt()
+    if (is.list(res)) return(res)
+    if (is.character(res)) stop(res, call. = FALSE)   # a time limit
+    size <- if (is.na(res)) size * 4 else Inf         # JSON is read to its end anyway
+  }
+}
+
+# Returns the paths or raw vector to read, and temporary files to delete afterwards. With a
+# finite n_max, a compressed file is left to read_top(): more(size) decompresses the first `size`
+# bytes, and returns TRUE if that was all.
+as_sources <- function(file, threads = 1L, n_max = Inf) {
+  if (!is.character(file) || length(file) < 2L) return(as_source(file, n_max))
   if (anyNA(file)) stop("`file` must not contain missing values.", call. = FALSE)
   path <- path.expand(file)
   temp <- character()
   done <- FALSE
   on.exit(if (!done) unlink(temp, recursive = TRUE))
+  url <- which(grepl("^(https?|ftps?)://", file))
+  # At the same time, unless the user chose another method, perhaps for a proxy or a password.
+  if (length(url) > 1L && getOption("download.file.method", "auto") %in% c("auto", "libcurl") &&
+      capabilities("libcurl")) {
+    to <- temp <- tempfile(rep.int("readfast-", length(url)))
+    old <- options(timeout = max(3600, getOption("timeout")))
+    on.exit(options(old), add = TRUE)
+    ok <- TRUE   # a transfer that broke off leaves part of a file, and only a warning
+    withCallingHandlers(
+      tryCatch(utils::download.file(file[url], to, "libcurl", quiet = TRUE, mode = "wb"),
+               error = function(e) ok <<- FALSE),
+      warning = function(w) { ok <<- FALSE; invokeRestart("muffleWarning") })
+    if (ok && all(file.exists(to))) path[url] <- to   # else one at a time, which tells what is wrong
+  }
   kind <- .Call(C_rf_kind, path)
-  for (i in which(is.na(kind) | kind != 1L)) {
-    x <- as_source(file[[i]])
+  gz <- which(kind == 4L)
+  if (length(gz)) {
+    to <- tempfile(rep.int("readfast-", length(gz)))
+    temp <- c(temp, to)
+    gunzip(path[gz], to, file[gz], threads)
+    path[gz] <- to
+  }
+  for (i in which(is.na(kind) | !kind %in% c(1L, 4L))) {
+    x <- as_source(if (i %in% url) path[[i]] else file[[i]], name = file[[i]])
     path[i] <- x$data
     temp <- c(temp, x$temp)
   }
@@ -309,8 +351,27 @@ as_sources <- function(file) {
   list(data = path, temp = temp)
 }
 
-as_source <- function(file) {
+# `name`: what to call it in messages.
+as_source <- function(file, n_max = Inf, name = file) {
   if (is.raw(file)) return(list(data = file, temp = character()))
+  is_path <- is.character(file) && length(file) == 1L && !is.na(file)
+  if (is_path) {   # the usual case
+    path <- path.expand(file)
+    if (identical(.Call(C_rf_kind, path), 1L)) return(list(data = enc2native(path), temp = character()))
+  }
+  # A path in disguise needs no copy. In binary mode, which is used for connections that are not
+  # open yet, file() does not convert the encoding either.
+  if (inherits(file, "file") && !isOpen(file)) {
+    path <- summary(file)$description
+    # file("stdin") and file("clipboard") are not files, even if one with that name exists.
+    if (!grepl("^(stdin|clipboard|X11_)", path) && isTRUE(file.size(path) > 0)) {
+      close(file)   # as copy_connection() does
+      file <- path
+    }
+  } else if (is_path && startsWith(file, "file:///")) {
+    path <- substring(file, if (.Platform$OS.type == "windows") 9L else 8L)
+    if (isTRUE(file.size(path) > 0)) file <- path
+  }
   temp <- character()
   new_temp <- function() {
     f <- tempfile("readfast-")
@@ -349,17 +410,63 @@ as_source <- function(file) {
     dir <- new_temp()
     path <- utils::unzip(path, exdir = dir)
     check_size(path, inside$Length)
+  } else if (kind == 4L) {
+    from <- path
+    path <- new_temp()
+    if (!is.character(name)) name <- from
+    if (n_max < Inf) {
+      done <- TRUE
+      return(list(data = enc2native(path), temp = temp, more = function(size) {
+        gunzip(from, path, name, limit = size)
+        file.size(path) < size
+      }))
+    }
+    gunzip(from, path, name)
   } else if (kind == 2L) {
-    # R does not tell when bzip2 or zstd data end too early or are damaged.
     size <- .Call(C_rf_full_size, path)
     con <- gzfile(path, "rb")
+    path <- new_temp()
+    # R does not tell when bzip2 or zstd data end too early. Damage inside bzip2 data still goes
+    # unnoticed.
+    whole <- function() if (!is.na(size) && size != file.size(path))
+      stop(if (is.character(name)) paste0(name, ": "), "The compressed data are damaged or incomplete.", call. = FALSE)
+    if (n_max < Inf) {
+      done <- TRUE
+      have <- 0
+      return(list(data = enc2native(path), temp = temp, con = con, more = function(size) {
+        end <- copy_part(con, path, size - have)
+        have <<- size
+        if (end) whole()
+        end
+      }))
+    }
     on.exit(close(con), add = TRUE)
-    path <- copy_connection(con, new_temp())
-    if (!is.na(size) && size != file.size(path))
-      stop(if (is.character(file)) paste0(file, ": "), "The compressed data are damaged or incomplete.", call. = FALSE)
+    copy_connection(con, path)
+    whole()
   }
   done <- TRUE
   list(data = enc2native(path), temp = temp)
+}
+
+# `name`: how to call the files in messages. Stops once there are `limit` bytes.
+gunzip <- function(from, to, name, threads = 1L, limit = Inf) {
+  bad <- .Call(C_rf_gunzip, from, to, threads, limit)
+  if (!is.null(bad)) stop(name[[bad[[2L]]]], ": ", bad[[1L]], call. = FALSE)
+}
+
+# Appends `size` bytes to a file. TRUE if that was all.
+copy_part <- function(con, path, size) {
+  had <- file.size(path)
+  total <- if (is.na(had)) 0 else had
+  out <- file(path, "ab")
+  while (size > 0 && length(x <- readBin(con, "raw", min(size, 4194304)))) {
+    writeBin(x, out)
+    size <- size - length(x)
+    total <- total + length(x)
+  }
+  close(out)
+  check_size(path, total)
+  size > 0
 }
 
 copy_connection <- function(con, path) {
