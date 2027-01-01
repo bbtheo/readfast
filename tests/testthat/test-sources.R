@@ -7,7 +7,7 @@ test_that("the fast kernels are in use where the CPU has them", {
 test_that("compressed files, connections, URLs and odd paths", {
   want <- data.frame(a = 1:2, b = c("x", "y"))
   txt <- c("a,b", "1,x", "2,y")
-  dir <- tempfile("with space \u00f8"); dir.create(dir)
+  dir <- tempfile(if (l10n_info()[["UTF-8"]]) "with space \u00f8" else "with space"); dir.create(dir)
   p <- function(x) file.path(dir, x)
   writeLines(txt, p("f.csv"))
   for (z in c("gz", "bz2", "xz")) {

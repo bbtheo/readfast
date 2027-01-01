@@ -32,8 +32,8 @@ test_that("doubles are correctly rounded", {
             "9007199254740993.0", "1.00000000000000011102230246251565404236316680908203125", "-0.0")
   want <- vapply(text, function(t) scan(text = t, quiet = TRUE, what = 0), 0, USE.NAMES = FALSE)
   # R's own parser is not always correctly rounded, so go through the exact value instead.
-  exact <- as.numeric(system2("python3", c("-c", shQuote("import sys\nfor l in sys.stdin: print(float(l).hex())")),
-                              input = text, stdout = TRUE))
+  exact <- as.numeric(tryCatch(system2("python3", c("-c", shQuote("import sys\nfor l in sys.stdin: print(float(l).hex())")),
+                                       input = text, stdout = TRUE), error = function(e) NULL))   # no python3
   skip_if(length(exact) != length(text), "python3 is needed for exact reference values")
   everywhere({
     got <- rf(c("x\n", paste0(text, "\n")))$x
@@ -278,9 +278,10 @@ test_that("the start state of a chunk is right after a quoted newline", {
 
 test_that("results match base R on random files", {
   set.seed(1)
+  accent <- if (l10n_info()[["UTF-8"]]) "\u00e9" else "e"   # else write.csv() would not write it as UTF-8
   for (i in 1:25) {
     n <- sample(1:400, 1)
-    word <- function(n) vapply(seq_len(n), function(k) paste(sample(c(letters, ",", "\"", "\n", " x", "\u00e9", "7"), sample(1:20, 1), TRUE), collapse = ""), "")
+    word <- function(n) vapply(seq_len(n), function(k) paste(sample(c(letters, ",", "\"", "\n", " x", accent, "7"), sample(1:20, 1), TRUE), collapse = ""), "")
     d <- data.frame(i = sample(-1e6:1e6, n, TRUE), x = signif(rnorm(n) * 10^sample(-5:5, n, TRUE), 12), s = trimws(word(n)), l = sample(c(TRUE, FALSE, NA), n, TRUE), k = paste0("g", sample(3, n, TRUE)))
     d$i[sample(n, n %/% 10)] <- NA
     d$s[!nzchar(d$s)] <- "z"
