@@ -24,11 +24,11 @@ static bool eisel_lemire(uint64_t w, int64_t q, uint64_t* bits) {
   int lz = __builtin_clzll(w);
   w <<= lz;
   const uint64_t* p5 = POW5[q + 342];
-  unsigned __int128 first = (unsigned __int128)w * p5[0];
+  u128 first = (u128)w * p5[0];
   uint64_t hi = (uint64_t)(first >> 64), lo = (uint64_t)first;
   const uint64_t mask = ~(uint64_t)0 >> 55;
   if ((hi & mask) == mask) {
-    uint64_t hi2 = (uint64_t)(((unsigned __int128)w * p5[1]) >> 64);
+    uint64_t hi2 = (uint64_t)(((u128)w * p5[1]) >> 64);
     lo += hi2;
     if (hi2 > lo) hi++;
   }

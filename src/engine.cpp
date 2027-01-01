@@ -151,7 +151,7 @@ void Buf::more(const Source& s, size_t n, char eol) {
 
 // ---- strings ----
 static inline uint64_t mix(uint64_t a, uint64_t b) {
-  unsigned __int128 m = (unsigned __int128)a * b;
+  u128 m = (u128)a * b;
   return (uint64_t)m ^ (uint64_t)(m >> 64);
 }
 
