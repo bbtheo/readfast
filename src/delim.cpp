@@ -279,17 +279,20 @@ void Engine::detect_first(Worker& worker, uint32_t file) {
     d.trim = false;
     d.empty_na = false;
     d.na = NaSet();
+    opt.fill = false;   // or every line would become a column
     return;
   }
   opt.format = F_DELIM;
 
   if (opt.delim_auto) {
-    static const char cand[] = {',', '\t', ';', '|', ' ', ':'};
+    static const char usual[] = {',', '\t', ';', '|', ' ', ':'}, comma_last[] = {'\t', ';', '|', ',', ' ', ':'};
+    const bool dec_comma = !opt.dec_auto && d.dec == ',';
+    const char (&cand)[6] = dec_comma ? comma_last : usual;
     double top = 0;
     size_t tw = 1;
-    char keep = ',';
+    char keep = dec_comma ? ';' : ',';
     for (char c : cand) {
-      if (!memchr(p, c, b.avail)) continue;
+      if (!memchr(p, c, b.avail) || c == d.quote) continue;
       Dialect t = d;
       t.delim = c;
       Rows r = split_rows(p, e, b.eof, t, 200);
@@ -297,6 +300,11 @@ void Engine::detect_first(Worker& worker, uint32_t file) {
       double sh;
       common_width(r, &w, &sh);
       if (w < 2) continue;
+      if (dec_comma && c == ',') {   // only if nothing else splits the rows, and the names do not look like 1,5
+        bool number = false;
+        for (auto& x : r[0]) number |= x.first < x.second && *x.first >= '0' && *x.first <= '9';
+        if (top > 0 || r[0].size() < w || number) continue;
+      }
       // The header must split as well, though it may lack a name for row names.
       if (r[0].size() == 1 || r[0].size() + 1 < w) sh *= 0.5;
       if ((c == ' ' || c == ':') && (sh < 0.95 || top > 0.8)) continue;
@@ -385,7 +393,7 @@ void Engine::count() {
   layout();
   if (json()) { count_json(); return; }
   if (chunks.empty()) return;
-  if (opt.fill) widths();
+  fill_columns();
   const size_t C = opt.chunk;
   const bool skip = cols.size() > 1;
   std::vector<Count> cnt(chunks.size());
@@ -603,6 +611,13 @@ void Engine::regularize(Worker& w, Fields* f, uint64_t row0) {
   f->cr = false;
 }
 
+void Engine::fill_columns() {
+  if (!opt.fill || filled_ || json()) return;
+  if (chunks.empty()) layout();
+  widths();
+  filled_ = true;
+}
+
 // fill = TRUE: the widest row decides the number of columns.
 void Engine::widths() {
   std::atomic<size_t> widest{cols.size()};
@@ -660,7 +675,7 @@ size_t Engine::typed(Type t, const Fields& f, size_t j, size_t from, bool lz, vo
     case T_I64: {
       int64_t* v = (int64_t*)dest;   // written as integers, then turned into doubles in place
       const size_t end = from + K->i64s(f.buf, ix, stride, n - from, cr, d, lz, v + from);
-      if (opt.big == BIG_INT64) return end;
+      if (opt.big == BIG_INT64 || (col && col->forced)) return end;
       for (; r < end; r++) {
         int64_t x;
         memcpy(&x, v + r, 8);
@@ -736,7 +751,7 @@ void Engine::read_delim(Worker& w, const Chunk& c, ChunkOut* o) {
     }
     for (size_t r = 0; (r = typed(k.type, f, j, r, true, dest, &k)) < f.nrow; r++) {
       if (k.type <= T_INT) ((int32_t*)dest)[r] = NA.i;
-      else if (k.type == T_I64 && opt.big == BIG_INT64) { int64_t v = INT64_MIN; memcpy(dest + 8 * r, &v, 8); }
+      else if (k.type == T_I64) { int64_t v = INT64_MIN; memcpy(dest + 8 * r, &v, 8); }
       else ((double*)dest)[r] = NA.d;
       k.nbad++;
       uint64_t at = c.row0 + r, was = k.bad_row;

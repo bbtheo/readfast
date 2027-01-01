@@ -91,3 +91,18 @@ test_that("schema and arguments", {
   expect_error(read_fast(1), "file")
   expect_s3_class(rf("a\n1\n", tibble = TRUE), "tbl_df")
 })
+
+test_that("connections that are already open", {
+  f <- tempfile()
+  on.exit(unlink(f))
+  for (open in list(file, gzfile, bzfile, xzfile)) {
+    con <- open(f, "wb"); writeLines(c("a,b", "1,x"), con); close(con)
+    for (mode in c("r", "rt", "rb")) {
+      con <- open(f, mode)
+      expect_identical(read_fast(con), data.frame(a = 1L, b = "x"))
+      expect_true(isOpen(con))
+      close(con)
+    }
+    expect_identical(read_fast(open(f)), data.frame(a = 1L, b = "x"))
+  }
+})

@@ -120,7 +120,10 @@ read_fast <- function(file, format = c("auto", "delim", "json", "ndjson", "lines
   res <- .Call(C_rf_read, src$data, opts, FALSE)
   for (w in res[[3L]]) warning(w, call. = FALSE)
   out <- res[[1L]]
-  if (!is.null(col_select)) out <- out[match(col_select, names(out))]
+  if (!is.null(col_select)) {
+    at <- match(col_select, names(out))
+    out <- out[at[!is.na(at)]]   # columns of type "skip" are not there
+  }
   if (!is.null(file_col)) {
     if (file_col %in% names(out))
       stop("The data already has a column called \"", file_col, "\". Choose another name for `file_col`.", call. = FALSE)
@@ -224,7 +227,6 @@ make_opts <- function(format, delim, header, col_types, col_select, na, quote, d
       stop("Unknown column type: ", col_types[is.na(types)][[1L]], ". Use one of ",
            toString(names(type_codes)), ".", call. = FALSE)
     types <- unname(types)
-    if (any(types == 3L)) bigint <- "integer64"
   }
   type_names <- names(col_types)
   if (!is.null(type_names) && any(type_names == ""))
@@ -319,7 +321,7 @@ copy_connection <- function(con, path) {
   }
   out <- file(path, "wb")
   on.exit(close(out), add = TRUE)
-  text <- summary(con)$text == "text" && !inherits(con, "gzfile")
+  text <- summary(con)$text == "text"   # as it was opened, by us or before
   repeat {
     if (text) {
       x <- readLines(con, 65536L, warn = FALSE)
