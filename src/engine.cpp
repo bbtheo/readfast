@@ -333,14 +333,14 @@ inline void StrCol::add_na() {
 }
 
 void StrCol::add_unescaped(const char* p, uint32_t len, char quote) {
-  if (tmp_.size() < (size_t)len + 32) tmp_.resize((size_t)len * 2 + 32);
-  char* t = tmp_.data();
-  uint32_t k = 0;
-  for (uint32_t i = 0; i < len; i++) {
-    t[k++] = p[i];
-    if (p[i] == quote && i + 1 < len && p[i + 1] == quote) i++;
+  if (mode != S_DICT) {
+    if (pos_ + len + 96 > room_) grow_bytes(pos_ + len + 96);
+    pos_ += K->unescape(bytes_ + pos_, p, len, quote);
+    ends_[r_++] = (uint32_t)pos_;
+    return;
   }
-  add(t, k);
+  if (tmp_.size() < (size_t)len + 96) tmp_.resize((size_t)len * 2 + 96);
+  add(tmp_.data(), K->unescape(tmp_.data(), p, len, quote));
 }
 
 void StrCol::push(const char* p, uint32_t len) { add(p, len); }
@@ -380,7 +380,7 @@ void Engine::strings(StrCol& out, const Fields& f, size_t j) {
     if (*s == quote && quote && e - s >= 2 && e[-1] == quote) {
       s++; e--;
       uint32_t n = (uint32_t)(e - s);
-      if (n && memchr(s, quote, n)) out.add_unescaped(s, n, quote);
+      if (n && (out.mode != S_DICT || memchr(s, quote, n))) out.add_unescaped(s, n, quote);
       else out.add(s, n);
       continue;
     }
@@ -399,7 +399,7 @@ void Engine::fail(const std::string& m, uint64_t row) {
 void Engine::poll() {
   if (!watch || std::this_thread::get_id() != main_) return;
   const auto now = std::chrono::steady_clock::now();
-  if (now - polled_ < std::chrono::milliseconds(50)) return;
+  if (now - polled_ < std::chrono::milliseconds(10)) return;
   polled_ = now;
   if (watch->interrupted()) throw Error{"Reading was interrupted."};
 }

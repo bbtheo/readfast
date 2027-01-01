@@ -450,6 +450,12 @@ test_that("several missing value strings are recognised in every kind of column"
   everywhere(expect_identical(rf(c("k,x\n", rep(c("k,1.5\n", "k,-\n"), 6)))$x, rep(c("1.5", "-"), 6)))
 })
 
+test_that("a \\r at the very end of a file whose data fills whole blocks is not part of the value", {
+  x <- paste0("a,b\n", strrep("1,2\n", 15), "1,2\r")
+  expect_equal(nchar(x) - 4, 64)
+  expect_equal(read_fast(charToRaw(x))$b, rep(2L, 16))
+})
+
 test_that("of several bad rows the first is reported", {
   x <- rep("1234567,1234567", 65536)
   x[c(8190, 8196)] <- "1234567"   # the end of one piece of the file and the start of the next

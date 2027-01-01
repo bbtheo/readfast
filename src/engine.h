@@ -194,7 +194,7 @@ struct Options {
   size_t chunk = 131072;
 };
 
-enum QMode : uint8_t { Q_NONE, Q_FAST, Q_SLOW };   // how to deal with quotes
+enum QMode : uint8_t { Q_NONE, Q_FAST, Q_ODD };   // how to deal with quotes
 
 // One of the files that become the data frame.
 struct File {
@@ -207,7 +207,6 @@ struct File {
   size_t chunk0 = 0, nchunk = 0;
   Format format = F_AUTO;
   bool array = false;         // JSON: the records are inside [ ]
-  QMode quotes = Q_NONE;
   std::vector<uint32_t> pos;  // where column j is, if the order differs from the first file
   size_t at(size_t j) const { return j < pos.size() ? pos[j] : j; }
 };
@@ -218,7 +217,8 @@ struct Chunk {
   uint32_t total;   // rows that start in this chunk
   uint32_t nrow;    // of which wanted (n_max)
   uint32_t first, last;  // JSON: offsets of the first and last record
-  uint8_t state;    // quote state at the first byte
+  uint8_t state;    // state of step() at the first byte
+  QMode quotes;
   bool blank;       // contains blank lines
   uint32_t file;
 };
@@ -233,7 +233,7 @@ struct Worker {
   Source src;             // the file it is working on, if there are several
   uint32_t file = UINT32_MAX;
   Buf buf, alt;
-  std::vector<uint32_t> idx;
+  std::vector<uint32_t> idx, idx2;
   std::vector<StrCol> str;
   std::vector<double> scratch;
   struct Extra { Type type; uint64_t row; };
@@ -269,7 +269,6 @@ class Engine {
   bool extend = true;               // JSON: keys missing from the sample become columns
   Type all_type = T_NA;             // JSON: the type the user wants for all columns, if any
   int nthreads(uint64_t bytes) const;
-  void fill_columns();              // fill = TRUE: columns that only later rows have
   bool int64(const Col& c) const { return opt.big == BIG_INT64 || (c.forced && c.type == T_I64); }
   bool json() const { return opt.format == F_JSON || opt.format == F_NDJSON; }
 
@@ -279,7 +278,6 @@ class Engine {
   std::vector<std::string> head_;   // header of the first file
   bool header_ = false;
   bool crlf_ = false;
-  bool filled_ = false;
   std::atomic<bool> stop_{false};
   std::mutex mu_;
   uint64_t err_row_ = UINT64_MAX;
@@ -310,9 +308,7 @@ class Engine {
   uint64_t top(const Source& s, Buf& b, bool first);
   void detect_first(Worker& w, uint32_t file);
   void detect_other(Worker& w, uint32_t file, uint32_t first);
-  size_t count_slow(Worker& w, File& f, uint64_t limit);
-  void widths();
-  uint32_t* index_slow(const char* p, size_t len, uint32_t base, uint8_t* st, uint32_t* out);
+  void unclosed(const File& f);
   Fields split(Worker& w, const Chunk& c, size_t span, bool known, bool fix = true);
   void regularize(Worker& w, Fields* f, uint64_t row0);
   void read_delim(Worker& w, const Chunk& c, ChunkOut* o);
