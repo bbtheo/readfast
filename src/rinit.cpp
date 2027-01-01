@@ -4,6 +4,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
+#ifdef _WIN32
+#define FSEEK(f, o) _fseeki64(f, o, SEEK_SET)
+#else
+#define FSEEK(f, o) fseeko(f, (off_t)(o), SEEK_SET)
+#endif
 #include <sys/types.h>
 #include <sys/stat.h>
 #define R_NO_REMAP
@@ -730,6 +735,59 @@ extern "C" SEXP rf_kind(SEXP paths) {
   UNPROTECT(1);
   return r;
 }
+// How many bytes a bzip2 or zstd file holds once decompressed: NA if that cannot be told, -1 if the
+// file ends too early. Reads only a few bytes per block.
+static double full_size(FILE* f) {
+  uint8_t b[4096] = {};
+  auto at = [&](double o, size_t n) { return o < 2e9 * 2e9 && !FSEEK(f, (int64_t)o) && fread(b, 1, n, f) == n; };
+  auto num = [&](const uint8_t* p, int n) { double x = 0; while (n--) x = x * 256 + p[n]; return x; };
+  if (!at(0, 4)) return NA_REAL;
+  if (!memcmp(b, "BZh", 3)) {   // the end is marked, but not at a whole byte
+    if (FSEEK(f, 0) || fseek(f, 0, SEEK_END)) return NA_REAL;
+    const long n = ftell(f);
+    if (n < 0) return NA_REAL;
+    const size_t k = (size_t)std::min<long>(n, (long)sizeof b);
+    size_t end = 0;   // of the last stream that is complete, with its checksum
+    for (long at = n - (long)k;; at -= std::min(at, (long)k - 16)) {   // further back only if something follows the data
+      if (fseek(f, at, SEEK_SET) || fread(b, 1, k, f) != k) return NA_REAL;
+      uint64_t x = 0;
+      for (size_t i = 0; i < k; i++) {
+        x = x << 8 | b[i];
+        for (int s = 0; s < 8; s++) if ((x >> s & 0xffffffffffffULL) == 0x177245385090ULL) end = i + 1 + (size_t)(39 - s) / 8;
+      }
+      if (end || !at) break;
+    }
+    if (!end || end > k || (end < k && !memcmp(b + end, "BZh", std::min<size_t>(3, k - end)))) return -1;   // another one began
+    return NA_REAL;
+  }
+  double o = 0, size = 0;
+  for (;;) {   // frames
+    if (!at(o, 4)) { return FSEEK(f, (int64_t)o) || fread(b, 1, 1, f) ? -1 : size; }
+    const uint32_t magic = load4((const char*)b);
+    if ((magic & ~15u) == 0x184d2a50u) { if (!at(o + 4, 4)) return -1; o += 8 + num(b, 4); continue; }
+    if (magic != 0xfd2fb528u) return o > 0 ? size : NA_REAL;   // something else behind the data
+    if (!at(o + 4, 1)) return -1;
+    const int h = b[0], one = h >> 5 & 1, known = h >> 6 ? 1 << (h >> 6) : one;
+    o += 5 + !one + ((1 << (h & 3)) >> 1);
+    if (known) { if (!at(o, (size_t)known)) return -1; size += num(b, known) + (known == 2 ? 256 : 0); }
+    else size = NA_REAL;
+    o += known;
+    for (bool last = false; !last;) {   // blocks
+      if (!at(o, 3)) return -1;
+      const uint32_t w = b[0] | b[1] << 8 | b[2] << 16;
+      last = w & 1;
+      o += 3 + ((w >> 1 & 3) == 1 ? 1 : w >> 3);
+    }
+    if (h & 4) o += 4;
+    if (!at(o - 1, 1)) return -1;
+  }
+}
+extern "C" SEXP rf_full_size(SEXP path) {
+  FILE* f = fopen(Rf_translateChar(STRING_ELT(path, 0)), "rb");
+  const double n = f ? full_size(f) : NA_REAL;
+  if (f) fclose(f);
+  return Rf_ScalarReal(n);
+}
 extern "C" SEXP rf_is_lazy(SEXP x) {
   return Rf_ScalarLogical(ALTREP(x) && R_altrep_inherits(x, lazy_class) && lazy_of(x) != nullptr);
 }
@@ -740,6 +798,7 @@ extern "C" void attribute_visible R_init_readfast(DllInfo* dll) {
                                           {"rf_many", (DL_FUNC)&rf_many, 1},
                                           {"rf_cores", (DL_FUNC)&rf_cores, 0},
                                           {"rf_kind", (DL_FUNC)&rf_kind, 1},
+                                          {"rf_full_size", (DL_FUNC)&rf_full_size, 1},
                                           {"rf_is_lazy", (DL_FUNC)&rf_is_lazy, 1},
                                           {nullptr, nullptr, 0}};
   R_registerRoutines(dll, nullptr, calls, nullptr, nullptr);
