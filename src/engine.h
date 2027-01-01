@@ -22,7 +22,11 @@ static const size_t PAD = 256;    // readable bytes behind it
 static const uint32_t NA_BIT = 0x80000000u;
 static const uint32_t NA_CODE = 0xffffffffu;
 
-struct Error { std::string msg; };
+struct Error {
+  std::string msg;
+  uint64_t at;   // of several errors in one read, the one with the lowest `at` is reported
+  Error(std::string m, uint64_t at = 0) : msg(std::move(m)), at(at) {}
+};
 
 // ---- input ----
 struct Source {
