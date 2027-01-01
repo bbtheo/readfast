@@ -51,12 +51,21 @@ struct NaSet {
   const char* s[32];
   uint32_t len[32];
   uint64_t lenmask = 0;  // bit k set when some NA string has length k (k < 64)
-  bool value = false;    // one of them, such as -999, could also be read as a number or a date
+  int nword = 0;
+  uint64_t word[32];     // those of at most 7 characters as numbers, for comparison with a whole field
+  // Those that can also be read as a number or a date, such as -999, with their values.
+  bool value = false;
+  int nint = 0, nnum = 0, ndate = 0, ndttm = 0;
+  int64_t ints[32];
+  double num[32], date[32], dttm[32];
+  void read_values(char dec);   // once the decimal mark is known
   bool logical = false;  // one of them could also be read as TRUE or FALSE
-  void add(const char* p) {
+  void add(const char* p, char quote = '"') {
     s[n] = p;
     len[n] = (uint32_t)strlen(p);
     if (len[n] < 64) lenmask |= (uint64_t)1 << len[n];
+    // A blank or a quote in one of them needs a closer look at how the field is written.
+    if (len[n] < 8 && !strchr(p, ' ') && !(quote && strchr(p, quote))) { word[nword] = 0; memcpy(word + nword++, p, len[n]); }
     if (strchr("+-.,0123456789", *p) && strpbrk(p, "0123456789")) value = true;
     int32_t b;
     if (parse_bool(p, p + len[n], &b)) logical = true;
@@ -142,6 +151,7 @@ bool parse_dttm(const char* s, const char* e, double* out);
 // Strips blanks and surrounding quotes. Returns true when the field is missing.
 // *quoted is set when it was quoted.
 bool strip_field(const char*& s, const char*& e, const Dialect& d, bool* quoted);
+bool is_na(const char* s, const char* e, const Dialect& d);   // whether it is missing in a typed column
 Type num_type(const Num& n, bool big_char);
 Type classify(const char* s, const char* e, const Dialect& d);
 
@@ -150,7 +160,7 @@ Type classify(const char* s, const char* e, const Dialect& d);
 int slow_bool(const char* s, const char* e, const Dialect& d, bool no_values, int32_t* out);
 int slow_int(const char* s, const char* e, const Dialect& d, bool lz_ok, int32_t* out);
 int slow_dbl(const char* s, const char* e, const Dialect& d, bool lz_ok, double* out);
-// Set by slow_dbl() when it meets a whole number above 2^53. None of the fast loops takes those.
+// Set by dbls() when it meets a whole number above 2^53.
 // Whoever calls dbls() looks at it and sets it back to false.
 extern thread_local bool big_whole;
 int slow_i64(const char* s, const char* e, const Dialect& d, bool lz_ok, int64_t* out);

@@ -124,7 +124,7 @@ int main(int argc, char** argv) {
   static const char* bits[] = {"1", "-2", "33.5", "007", "NA", "", "\"", "\"\"", ",", "\n", "\r\n", " ", "a", "bc", "TRUE", "2024-01-31", "1e5",
                                "12345678901", "0.1234567890123456789", ";", "\t", "x y", "2024-01-31 10:00:00", "9999999999999999", "-", ".", "\\",
                                "1706704200", "1706704200123", "1706704200.123456", "-1", "2147483648", "2024-02-29T23:59:60.5Z", "2023-02-29",
-                               "2024-01-31T10:00:00+02:00", "2024-01-31 10:00", "2024-01-31 10:00:00.123456789", "1900-01-01"};
+                               "2024-01-31T10:00:00+02:00", "2024-01-31 10:00", "2024-01-31 10:00:00.123456789", "1900-01-01", "-0"};
   const int nbits = (int)(sizeof bits / sizeof *bits);
   static const char* js[] = {"1", "-2.5", "null", "true", "\"x\"", "\"a\\\"b\"", "\"\\\\\"", "[1,{\"q\":\"]\"}]", "{\"z\":{}}", "\"2024-01-31\"", "\"2024-01-31T10:00:00.25Z\"", "1706704200123", "\"\\u00e9\"", "12345678901", "{", "\"", "]"};
   long n = 0, errors = 0;
@@ -132,7 +132,7 @@ int main(int argc, char** argv) {
   while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < secs) {
     std::string s;
     int kind = pick(4);
-    sentinel = pick(4) ? nullptr : bits[(const int[]){0, 15, 22, 27, 30, 37}[pick(6)]];
+    sentinel = pick(4) ? nullptr : bits[(const int[]){0, 2, 3, 13, 15, 22, 23, 27, 28, 29, 30, 31, 37}[pick(13)]];
     if (kind == 0) for (int i = pick(80); i >= 0; i--) s += bits[pick(nbits)];
     else if (kind == 1) {        // mostly valid CSV
       int nc = 1 + pick(5), nr = pick(40);
@@ -143,7 +143,11 @@ int main(int argc, char** argv) {
         for (int c = 0; c < nc; c++) {
           if (c) s += ",";
           if (!r) s += (char)('a' + c);
-          else if (usual[c] && c == 4 && pick(12)) { if (!strpbrk(usual[c], "\",\r\n")) s += "\"" + std::string(usual[c]) + "\""; }
+          else if (usual[c] && c >= 3 && pick(12)) {   // in quotes, or with blanks around it
+            if (strpbrk(usual[c], "\",\r\n")) continue;
+            const std::string x = c == 4 && pick(12) ? "\"" + std::string(usual[c]) + "\"" : usual[c];
+            s += c == 4 && pick(4) ? x : std::string((size_t)pick(pick(6) ? 5 : 33), ' ') + x + std::string((size_t)pick(3), ' ');
+          }
           else if (pick(usual[c] ? 40 : 4) == 0) { s += '"'; for (int i = pick(6); i > 0; i--) { const char* b = bits[pick(nbits)]; if (*b != '"') s += b; else s += "\"\""; } s += '"'; }
           else { const char* b = usual[c] && pick(12) ? usual[c] : bits[pick(nbits)]; if (!strpbrk(b, "\",\r\n")) s += b; }
         }

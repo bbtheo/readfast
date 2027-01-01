@@ -132,7 +132,7 @@ test_that("unix times in seconds, milliseconds, microseconds and with decimals",
 
 test_that("missing values that look like numbers or dates are missing in every row", {
   everywhere({
-    for (v in list(c("-999", 1:9), c("0", 1:9 + 1700000000), c("-1", 1:9 + 1.7e12), c("0", 1:9 + 1700000000.25), c("-9.5", 1:9 / 4))) {
+    for (v in list(c("-999", 1:9), c("9999999999", 1:9), c("-999.0", 1:9), c("0", 1:9 + 1700000000), c("-1", 1:9 + 1.7e12), c("0", 1:9 + 1700000000.25), c("-9.5", 1:9 / 4))) {
       x <- rep(v, length.out = 47)
       expect_identical(is.na(rf(c("k,x\n", paste0("k,", x, "\n")), na = v[1])$x), x == v[1], info = v[1])
     }
@@ -415,6 +415,39 @@ test_that("a single column of datetimes or times stays one column", {
     expect_named(rf("name,08:00,09:00\nAnn,busy,free\nBob,free,busy\n"), c("name", "08:00", "09:00"))
     expect_identical(rf(c(rep("12:30:00\n", 30), "NA\n"))$V1, c(rep("12:30:00", 30), NA))
   })
+})
+
+test_that("a number only counts as missing if it is written like the missing value", {
+  everywhere({
+    x <- rep(c("-999", "-999.0", "1.5", "-9", "0"), 9)
+    expect_identical(rf(c("k,x\n", paste0("k,", x, "\n")), na = c("-999", "-9"))$x, ifelse(x %in% c("-999", "-9"), NA, as.numeric(x)))
+  })
+})
+
+test_that("numbers in quotes and with blanks around them are read like plain ones", {
+  set.seed(5)
+  for (x in list(c(sample(-99999:99999, 90), NA), c(1700000000 + 0:89, NA), c(1.7e12 + 0:89, NA), c(round(rnorm(90) * 100, 3), NA), c(-0, 0.5, NA))) everywhere({
+    s <- ifelse(is.na(x), "NA", sprintf("%.15g", x))
+    if (is.integer(x)) s <- ifelse(is.na(x), "NA", as.character(x))
+    want <- if (all(x == round(x), na.rm = TRUE) && max(abs(x), na.rm = TRUE) < 2^31 && !any(1 / x[!is.na(x)] == -Inf)) as.integer(x) else as.double(x)
+    for (y in list(paste0("\"", s, "\""), ifelse(is.na(x), s, paste0("\"", s, "\"")), formatC(s, width = 15), formatC(s, width = -15), paste0(" \"", s, "\" "), formatC(s, width = 25),
+                   ifelse(seq_along(s) %% 7 == 0, paste0("\"", s, "\""), s)))
+      expect_identical(rf(c("k,x\r\n", paste0("k,", y, "\r\n")))$x, want)
+  })
+  everywhere({
+    expect_identical(rf(c("k,x\n", rep(c("k,\" 5\"\n", "k,5\n"), 6)))$x, rep(c(" 5", "5"), 6))
+    expect_identical(rf(c("k,x\n", rep(c("k,5 5\n", "k, 5\n"), 6)))$x, rep(c("5 5", "5"), 6))
+  })
+})
+
+test_that("several missing value strings are recognised in every kind of column", {
+  na <- c("NA", "-", ".", "N/A", "NULL", "missing", "not known")
+  for (v in list(1:9, 1700000000 + 1:9, 1.7e12 + 1:9, 1:9 / 4, -(1:9) / 8)) everywhere({
+    x <- rep(c(na, sprintf("%.15g", v)), 5)
+    want <- suppressWarnings(as.numeric(x))
+    expect_equal(as.numeric(rf(c("k,x\n", paste0("k,", x, "\n")), na = na)$x), want, tolerance = 0)
+  })
+  everywhere(expect_identical(rf(c("k,x\n", rep(c("k,1.5\n", "k,-\n"), 6)))$x, rep(c("1.5", "-"), 6)))
 })
 
 test_that("of several bad rows the first is reported", {
