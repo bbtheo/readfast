@@ -241,10 +241,10 @@ make_opts <- function(format, delim, header, col_types, col_select, na, quote, d
     stop("Either all or none of `col_types` must be named.", call. = FALSE)
   if (!is.null(col_select) && (!is.character(col_select) || anyNA(col_select) || !length(col_select)))
     stop("`col_select` must be a vector of column names.", call. = FALSE)
-  list(
+  opts <- list(
     format = match(format, c("auto", "delim", "json", "ndjson", "lines")) - 1L,
     delim = as.character(delim), header = header, types = types,
-    type_names = as.character(type_names), select = enc2utf8(as.character(col_select)),
+    type_names = enc2utf8(as.character(type_names)), select = enc2utf8(as.character(col_select)),
     na = enc2utf8(na[!is.na(na)]), empty_na = "" %in% na, quote = quote,
     dec = as.character(dec), skip = as.double(skip), comment = comment,
     n_max = min(as.double(n_max), 2^53), fill = fill, trim = trim, lazy = lazy,
@@ -252,6 +252,14 @@ make_opts <- function(format, delim, header, col_types, col_select, na, quote, d
     latin1 = encoding == "latin1", threads = max(1L, as.integer(threads)),
     chunk = as.integer(getOption("readfast.chunk", 131072L)) %/% 64L * 64L
   )
+  if (encoding == "latin1") {   # these are compared byte by byte with what is in the file
+    text <- c("type_names", "select", "na", "comment")
+    opts[text] <- lapply(opts[text], function(x) {
+      y <- iconv(enc2utf8(x), "UTF-8", "CP1252")   # as R itself reads strings marked latin1
+      ifelse(is.na(y), x, y)
+    })
+  }
+  opts
 }
 
 # Returns the paths or raw vector to read, and temporary files to delete afterwards.

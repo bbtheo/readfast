@@ -299,6 +299,21 @@ struct State {
 };
 
 static char message[2048];
+// Messages with names from a latin1 file, for R in UTF-8.
+static std::string utf8(const std::string& x, bool latin1) {
+  static const uint16_t high[32] = {0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F,
+                                    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178};
+  if (!latin1) return x;
+  std::string y;
+  for (char k : x) {
+    uint32_t c = (unsigned char)k;
+    if (c >= 0x80 && c < 0xA0) c = high[c - 0x80];
+    if (c < 0x80) y += (char)c;
+    else if (c < 0x800) { y += (char)(0xC0 | c >> 6); y += (char)(0x80 | (c & 63)); }
+    else { y += (char)(0xE0 | c >> 12); y += (char)(0x80 | (c >> 6 & 63)); y += (char)(0x80 | (c & 63)); }
+  }
+  return y;
+}
 static void parse_pass(void* data) {   // no R error may leave this function
   State& s = *(State*)data;
   try { s.e.parse(&s.c); return; }
@@ -330,7 +345,7 @@ static void apply_types(State& s) {
   auto find = [&](const std::string& n) -> int {
     for (size_t j = 0; j < e.cols.size(); j++) if (e.cols[j].name == n) return (int)j;
     if (e.json()) return e.json_column(n);
-    throw Error{"There is no column called \"" + n + "\"."};
+    throw Error{"There is no column called \"" + utf8(n, e.opt.latin1) + "\"."};
   };
   for (size_t k = 0; k < s.ttypes.size(); k++) {
     size_t j;
@@ -566,9 +581,9 @@ static SEXP read_body(void* data) {
         Col& c = e.cols[j];
         if (!c.active) continue;
         if (c.nbad) s.warn.push_back(format("Column '%s': %llu value%s could not be read as %s and became NA (first in row %llu).",
-            c.name.c_str(), (unsigned long long)c.nbad.load(), c.nbad == 1 ? "" : "s", TYPE_NAME[c.type], (unsigned long long)c.bad_row.load() + 1));
+            utf8(c.name, e.opt.latin1).c_str(), (unsigned long long)c.nbad.load(), c.nbad == 1 ? "" : "s", TYPE_NAME[c.type], (unsigned long long)c.bad_row.load() + 1));
         if (c.inexact && c.cur == c.type) s.warn.push_back(format("Column '%s' has whole numbers above 2^53, which lose digits as double. "
-            "Use bigint = \"character\"%s to keep them.", c.name.c_str(), c.type == T_DBL ? "" : " or \"integer64\""));
+            "Use bigint = \"character\"%s to keep them.", utf8(c.name, e.opt.latin1).c_str(), c.type == T_DBL ? "" : " or \"integer64\""));
       }
     });
     // Hand lazy columns over to R, and turn the others into R strings.

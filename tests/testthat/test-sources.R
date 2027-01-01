@@ -81,6 +81,16 @@ test_that("strings are the same whichever way they are made", {
   both_orders(expect_identical(rf(js)$x, x))
 })
 
+test_that("names, NA strings and comments in latin1", {
+  rf1 <- function(x, ...) read_fast(iconv(x, "UTF-8", "CP1252", toRaw = TRUE)[[1]], encoding = "latin1", ...)
+  name <- "\u00e9t\u00e9"
+  x <- paste0(name, ",b\n1,x\n2,y\n")
+  expect_identical(rf1(x, col_select = name), setNames(data.frame(1:2), name))
+  expect_identical(rf1(x, col_types = setNames("double", name))[[1]], c(1, 2))
+  expect_identical(rf1("\u00e9 z\na,b\n1,x\n", comment = "\u00e9"), data.frame(a = 1L, b = "x"))
+  expect_identical(rf1("a\nx\n\u20ac\n", na = "\u20ac")$a, c("x", NA))
+})
+
 test_that("schema and arguments", {
   s <- read_fast_schema(csv("a|b\n1|x\n2.5|y\n"))
   expect_identical(s$type, c("double", "character"))
