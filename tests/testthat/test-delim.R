@@ -354,6 +354,16 @@ test_that("a \\n inside quotes near the top does not pass for the line end", {
   for (n in c(1, 5000)) expect_identical(rf(paste0("a,", strrep("c", n), "\r\r\n1,2\r\r\n3,4\r\r\n"))[[1]], c(1L, 3L))
 })
 
+test_that("a first row with long text in several lines is read", {
+  long <- strrep("line of text\n", 20000)
+  for (delim in list(NULL, ","))
+    expect_identical(rf(paste0("1,\"", long, "\"\n2,\"b\"\n"), delim = delim), data.frame(V1 = 1:2, V2 = c(long, "b")))
+})
+
+test_that("a quote that stays open in the header is an error", {
+  for (n in c(2, 30000)) expect_error(rf(c("id,\"name\n", paste0(1:n, ",abcd\n"))), "byte 4 is never closed")
+})
+
 test_that("types and selections that meet other arguments", {
   # Chosen and skipped at once
   for (x in c("a,b\n1,2\n", '{"a":1,"b":2}'))
