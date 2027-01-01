@@ -316,10 +316,12 @@ int slow_int(const char* s, const char* e, const Dialect& d, bool lz_ok, int32_t
   return 0;
 }
 
+thread_local bool big_whole = false;
 int slow_dbl(const char* s, const char* e, const Dialect& d, bool lz_ok, double* out) {
   if (typed_na(s, e, d)) { *out = NA.d; return 0; }
   Num n;
   if (!parse_num(s, e, d.dec, &n) || (n.lead_zero && !lz_ok)) return 1;
+  if (n.whole && num_type(n, true) == T_STR) big_whole = true;
   *out = n.d;
   return 0;
 }

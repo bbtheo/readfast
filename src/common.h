@@ -142,6 +142,9 @@ Type classify(const char* s, const char* e, const Dialect& d);
 // Slow paths for the column loops: 0 = value (or NA) stored, 1 = not this type.
 int slow_int(const char* s, const char* e, const Dialect& d, bool lz_ok, int32_t* out);
 int slow_dbl(const char* s, const char* e, const Dialect& d, bool lz_ok, double* out);
+// Set by slow_dbl() when it meets a whole number above 2^53. None of the fast loops takes those.
+// Whoever calls dbls() looks at it and sets it back to false.
+extern thread_local bool big_whole;
 int slow_i64(const char* s, const char* e, const Dialect& d, bool lz_ok, int64_t* out);
 int slow_time(const char* s, const char* e, const Dialect& d, bool clock, double* out);
 
