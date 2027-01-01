@@ -477,6 +477,16 @@ void Engine::each_chunk(size_t from, size_t to, const std::function<void(Worker&
   });
 }
 
+// With n_max, chunks are counted in batches until there are enough rows. The first one tells
+// about how many more it takes.
+size_t Engine::batch_end(size_t done, uint64_t rows) const {
+  const size_t left = chunks.size() - done;
+  if (opt.n_max == UINT64_MAX) return chunks.size();
+  if (!done) return std::min<size_t>(left, 1);
+  const uint64_t more = rows ? (opt.n_max - rows) / (rows / done + 1) : done;
+  return done + (size_t)std::min<uint64_t>(left, more + 1);
+}
+
 void Engine::layout() {
   chunks.clear();
   for (uint32_t i = 0; i < files.size(); i++) {
@@ -511,7 +521,7 @@ void Engine::number_rows() {
 void Engine::parse(Consumer* cons) {
   bool eager = false;
   if (!json()) odd_.assign(chunks.size() * ((cols.size() + 7) / 8), 0);
-  const int T = nthreads(todo());
+  const int T = nthreads(std::min<uint64_t>(todo(), chunks.size() * opt.chunk));   // less with n_max
   while ((int)workers_.size() < T) workers_.emplace_back(new Worker);
   for (size_t j = 0; j < cols.size(); j++) {
     Col& c = cols[j];

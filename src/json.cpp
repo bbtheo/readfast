@@ -234,7 +234,7 @@ void Engine::count_json() {
   std::vector<Scan> sc;
   std::vector<char> esc(n);
   for (const File& f : files) if (f.format == F_JSON) { sc.resize(n); break; }
-  each_chunk(0, n, [&](Worker& w, size_t i) {
+  const auto look = [&](Worker& w, size_t i) {
     const Chunk& c = chunks[i];
     const File& f = files[c.file];
     const Source& s = open(w, c.file);
@@ -257,33 +257,40 @@ void Engine::count_json() {
     }
     esc[i] = k & 1;
     scan(p, len, c.off > f.start && guess_inside(p, len), esc[i], &sc[i]);
-  });
+  };
   bool in = false;
   int64_t depth = 0;
   Worker w;
-  for (size_t i = 0; i < n; i++) {
-    Chunk& c = chunks[i];
-    const File& f = files[c.file];
-    if (f.format == F_NDJSON) { c.total = (uint32_t)cnt[i].rows[0]; continue; }
-    named(c.file, [&] {
-      if (c.off == f.start) { in = false; depth = 0; }
-      if (sc[i].in_string != in) {   // guessed wrong
-        w.buf.load(open(w, c.file), c.off, C + 64, f.start, '\n');
-        scan(w.buf.p, std::min(C, w.buf.avail), in, esc[i], &sc[i]);
-      }
-      int64_t k = -depth - sc[i].lo;
-      if (k >= 0 && k < (int64_t)sc[i].level.size()) {
-        const Level& l = sc[i].level[(size_t)k];
-        c.total = l.n;
-        c.first = l.first;
-        c.last = l.last;
-      }
-      depth += sc[i].delta;
-      in ^= sc[i].odd;
-      if (i + 1 == f.chunk0 + f.nchunk && (in || depth > (f.array ? -1 : 0)))
-        throw Error{"The JSON is incomplete: the file ends inside a value."};
-    });
+  uint64_t rows = 0;
+  size_t i = 0;
+  while (i < n && rows < opt.n_max) {
+    const size_t b0 = i, b1 = batch_end(i, rows);
+    each_chunk(b0, b1, look);
+    for (; i < b1; i++) {
+      Chunk& c = chunks[i];
+      const File& f = files[c.file];
+      if (f.format == F_NDJSON) { rows += c.total = (uint32_t)cnt[i].rows[0]; continue; }
+      named(c.file, [&] {
+        if (c.off == f.start) { in = false; depth = 0; }
+        if (sc[i].in_string != in) {   // guessed wrong
+          w.buf.load(open(w, c.file), c.off, C + 64, f.start, '\n');
+          scan(w.buf.p, std::min(C, w.buf.avail), in, esc[i], &sc[i]);
+        }
+        int64_t k = -depth - sc[i].lo;
+        if (k >= 0 && k < (int64_t)sc[i].level.size()) {
+          const Level& l = sc[i].level[(size_t)k];
+          rows += c.total = l.n;
+          c.first = l.first;
+          c.last = l.last;
+        }
+        depth += sc[i].delta;
+        in ^= sc[i].odd;
+        if (i + 1 == f.chunk0 + f.nchunk && (in || depth > (f.array ? -1 : 0)))
+          throw Error{"The JSON is incomplete: the file ends inside a value."};
+      });
+    }
   }
+  chunks.resize(i);
   number_rows();
 }
 

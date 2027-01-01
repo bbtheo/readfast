@@ -315,6 +315,7 @@ class Engine {
   void each_file(const std::vector<uint32_t>& which, const std::function<void(Worker&, uint32_t)>& f);
   const Source& open(Worker& w, uint32_t file);
   uint64_t todo() const;
+  size_t batch_end(size_t done, uint64_t rows) const;
   void layout();
   void number_rows();
   // Runs f. If there are several files, errors tell which one is to blame.
