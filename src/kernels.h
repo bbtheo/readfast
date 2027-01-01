@@ -26,6 +26,14 @@ static inline uint64_t eq2(const V64& v, char c, char d) {
   return (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(v.a, x), _mm256_cmpeq_epi8(v.a, y))) |
          ((uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(v.b, x), _mm256_cmpeq_epi8(v.b, y))) << 32);
 }
+static inline uint64_t eq3(const V64& v, char c, char d, char e) {
+  __m256i x = _mm256_set1_epi8(c), y = _mm256_set1_epi8(d), z = _mm256_set1_epi8(e);
+  auto any = [&](__m256i a) {
+    return (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(_mm256_cmpeq_epi8(a, x),
+                                          _mm256_cmpeq_epi8(a, y)), _mm256_cmpeq_epi8(a, z)));
+  };
+  return any(v.a) | ((uint64_t)any(v.b) << 32);
+}
 #elif defined(__SSE2__)
 struct V64 { __m128i v[4]; };
 static inline V64 load64(const char* p) {
@@ -41,6 +49,7 @@ static inline uint64_t eq(const V64& v, char c) {
   return m;
 }
 static inline uint64_t eq2(const V64& v, char c, char d) { return eq(v, c) | eq(v, d); }
+static inline uint64_t eq3(const V64& v, char c, char d, char e) { return eq(v, c) | eq(v, d) | eq(v, e); }
 #elif defined(__ARM_NEON) && defined(__aarch64__)
 struct V64 { uint8x16_t v[4]; };
 static inline V64 load64(const char* p) {
@@ -62,6 +71,7 @@ static inline uint64_t eq(const V64& v, char c) {
   return mask64(vceqq_u8(v.v[0], x), vceqq_u8(v.v[1], x), vceqq_u8(v.v[2], x), vceqq_u8(v.v[3], x));
 }
 static inline uint64_t eq2(const V64& v, char c, char d) { return eq(v, c) | eq(v, d); }
+static inline uint64_t eq3(const V64& v, char c, char d, char e) { return eq(v, c) | eq(v, d) | eq(v, e); }
 #else
 struct V64 { uint64_t v[8]; };
 static inline V64 load64(const char* p) { V64 r; memcpy(r.v, p, 64); return r; }
@@ -76,6 +86,7 @@ static inline uint64_t eq(const V64& v, char c) {
   return m;
 }
 static inline uint64_t eq2(const V64& v, char c, char d) { return eq(v, c) | eq(v, d); }
+static inline uint64_t eq3(const V64& v, char c, char d, char e) { return eq(v, c) | eq(v, d) | eq(v, e); }
 #endif
 
 static inline uint64_t prefix_xor(uint64_t x) {
@@ -93,10 +104,32 @@ static void count(const char* p, size_t len, const Dialect& d, bool skip_blank, 
   uint64_t in = 0;                              // ~0 while an odd number of quotes has been seen
   // Carries: the previous byte ended a row. If we start inside quotes it cannot have.
   uint64_t nl0 = (uint8_t)p[-1] == (uint8_t)d.eol, nl1 = 0;
-  uint64_t cr_c = p[-1] == '\r';                // carry: previous byte was \r
-  uint64_t sep_c = nl0 | (p[-1] == d.delim) | (q && p[-1] == q);
+  // Up to the first quote, \r or NUL only newlines matter. If we start inside quotes, no row
+  // starts here at all.
+  size_t i0 = 0;
+  const char cr0 = d.eol == '\n' ? '\r' : 0;
+  const size_t plain = p[-1] == '\r' ? 0 : len;   // else \r\n may start before p
+  for (; i0 + 512 <= plain; i0 += 512) {
+    uint64_t c = nl0, n = 0, blank = 0, other = 0;
+    for (size_t k = i0; k < i0 + 512; k += 64) {
+      V64 v = load64(p + k);
+      const uint64_t nl = eq(v, d.eol), s = (nl << 1) | c;
+      c = nl >> 63;
+      other |= eq3(v, 0, q, cr0);
+      if (!q) other |= s & eq2(v, ' ', '\t');   // for `indent`
+      blank |= s & nl;
+      n += (uint64_t)__builtin_popcountll(skip_blank ? s & ~nl : s);
+    }
+    if (other) break;
+    rows0 += n;
+    blank0 |= blank;
+    nl0 = c;
+  }
+  const char before0 = p[(ptrdiff_t)i0 - 1];
+  uint64_t cr_c = !i0 && before0 == '\r';       // carry: previous byte was \r, which the loop above never passes as such
+  uint64_t sep_c = nl0 | (before0 == d.delim) | (q && before0 == q);
   uint64_t cl0 = 0, cl1 = 0;                    // carry: previous byte closed a quoted field
-  for (size_t i = 0; i < len; i += 64) {
+  for (size_t i = i0; i < len; i += 64) {
     V64 v = load64(p + i);
     uint64_t valid = len - i >= 64 ? ~(uint64_t)0 : (((uint64_t)1 << (len - i)) - 1);
     uint64_t nl = eq(v, d.eol), cr = d.eol == '\n' ? eq(v, '\r') : 0;
@@ -231,10 +264,10 @@ static inline bool digits16(const char* p, uint32_t nd, uint64_t* v) {
   return true;
 }
 
-// The loops for missing values that would pass for a number or date, such as -999: every
-// field has to be compared with them first.
-#define RF_CAREFUL_IF(when, slow)                                    \
-  if (__builtin_expect(when, 0)) {                    \
+// For missing values that would pass for a value, such as FALSE among logicals: every field has
+// to be compared with them first.
+#define RF_CAREFUL_IF(when, slow)                           \
+  if (__builtin_expect(when, 0)) {                          \
     for (size_t r = 0; r < n; r++, ix += stride) {          \
       const char* s = buf + (uint32_t)(ix[-1] + 1);         \
       const char* e = buf + ix[0];                          \
@@ -244,8 +277,31 @@ static inline bool digits16(const char* p, uint32_t nd, uint64_t* v) {
     return n;                                               \
   }
 
-#define RF_CAREFUL(slow) RF_CAREFUL_IF(d.na.value, slow)
-
+// Leaves out blanks and one pair of quotes around a field. False if there are none.
+static inline bool strip(const char*& s, const char*& e, const Dialect& d) {
+  const char *a = s, *z = e;
+  if (d.trim) { while (a < z && *a == ' ') a++; while (a < z && z[-1] == ' ') z--; }
+  if (d.quote && z - a >= 2 && *a == d.quote && z[-1] == d.quote) { a++; z--; }
+  if (a == s && z == e) return false;
+  s = a; e = z;
+  return true;
+}
+// slow_int(), with a quick attempt for short numbers in quotes or blanks.
+RF_APART int bare_int(const char* s, const char* e, const Dialect& d, bool lz_ok, int32_t* out) {
+  const char *a = s, *z = e;
+  if (strip(a, z, d)) {
+    const uint32_t neg = same(*a, '-'), nd = (uint32_t)(z - a) - neg;
+    if (nd - 1 < 8) {
+      const uint64_t w = load8(a + neg), t = (w ^ ZEROS) << (64 - 8 * nd);
+      if (all_digits(t) && ((w & 0xff) != '0' || nd == 1 || lz_ok)) {
+        const int32_t v = (int32_t)digits8(t);
+        *out = (v ^ -(int32_t)neg) + (int32_t)neg;
+        return 0;
+      }
+    }
+  }
+  return slow_int(s, e, d, lz_ok, out);
+}
 static size_t ints1(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
                    const Dialect& d, bool lz_ok, int32_t* out) {
   for (size_t r = 0; r < n; r++, ix += stride) {
@@ -270,20 +326,16 @@ static size_t ints1(const char* buf, const uint32_t* ix, size_t stride, size_t n
       uint64_t v;
       if (s[neg] != '0' && digits16(s + neg, nd, &v)) {
         if (v <= INT32_MAX) { out[r] = neg ? -(int32_t)v : (int32_t)v; continue; }
-        return r;
       }
     }
-    if (slow_int(s, e, d, lz_ok, out + r)) return r;
+    if (bare_int(s, e, d, lz_ok, out + r)) return r;
   }
   return n;
 }
 
-// The first NA string as a number, for comparison with a whole field.
+// The first short NA string as a number, for comparison with a whole field.
 static inline uint64_t na_word(const NaSet& na) {
-  if (!na.n || na.len[0] > 7) return 0x100;   // has a NUL byte in front of another one, so no field equals it
-  uint64_t w = 0;
-  memcpy(&w, na.s[0], na.len[0]);
-  return w;
+  return na.nword ? na.word[0] : 0x100;   // has a NUL byte in front of another one, so no field equals it
 }
 
 #if defined(RF_AVX2)
@@ -362,6 +414,83 @@ RF_INLINE bool four(const char* buf, const uint32_t* ix, size_t stride, bool cr,
   return true;
 }
 
+// Moves the end of a field of at most 32 characters in front of its quotes and the blanks around
+// it, and returns the length that is left. The same as strip_field().
+RF_INLINE uint32_t undress(const char*& e, uint32_t len, __m256i quote, uint32_t quotes, uint32_t blanks) {
+  const __m256i x = _mm256_loadu_si256((const __m256i*)(e - 32));
+  const uint64_t q = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, quote)) & quotes;
+  const uint64_t text = ~((uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, _mm256_set1_epi8(' '))) & blanks) &
+                        ((uint64_t)0xffffffff << (32 - len)) & 0xffffffff;
+  if (!text) return 0;
+  const uint32_t a = (uint32_t)__builtin_ctzll(text), b = 63 - (uint32_t)__builtin_clzll(text);
+  const uint32_t both = (uint32_t)((q >> a) & (q >> b)) & below(a, b);
+  e -= 31 - b + both;
+  return b + 1 - a - 2 * both;
+}
+// Whether one of four fields has a quote or a blank at an end. If not, there is no need to try.
+static inline bool dressed(const char* buf, const uint32_t* ix, size_t stride, bool cr, const Dialect& d) {
+  uint32_t any = 0;
+  for (int k = 0; k < 4; k++, ix += stride) {
+    const char a = buf[(uint32_t)(ix[-1] + 1)], z = *(buf + ix[0] - 1 - cr);
+    any |= (d.quote && a == d.quote) | (d.trim && (a == ' ' || z == ' '));
+  }
+  return any;
+}
+RF_INLINE bool four_bare(const char* buf, const uint32_t* ix, size_t stride, bool cr, const Dialect& d, Four* f) {
+  if (!four(buf, ix, stride, cr, f)) return false;
+  if (!none(_mm256_cmpgt_epi64(f->len, _mm256_set1_epi64x(32)))) return false;
+  const char c = d.quote;
+  const uint32_t *i1 = ix + stride, *i2 = i1 + stride, *i3 = i2 + stride;
+  const char *s0 = buf + (uint32_t)(ix[-1] + 1), *s1 = buf + (uint32_t)(i1[-1] + 1),
+             *s2 = buf + (uint32_t)(i2[-1] + 1), *s3 = buf + (uint32_t)(i3[-1] + 1);
+  if (c && ((*s0 ^ c) | (*s1 ^ c) | (*s2 ^ c) | (*s3 ^ c) | (f->e0[-1] ^ c) | (f->e1[-1] ^ c) | (f->e2[-1] ^ c) | (f->e3[-1] ^ c)) == 0 &&
+      none(_mm256_cmpgt_epi64(_mm256_set1_epi64x(2), f->len))) {   // the usual case: quotes and nothing else
+    f->e0--; f->e1--; f->e2--; f->e3--;
+    f->len = _mm256_sub_epi64(f->len, _mm256_set1_epi64x(2));
+    return true;
+  }
+  // Right-aligned: blanks in front only. If one is elsewhere it stays among the digits, which rejects the four.
+  if (d.trim && none(_mm256_cmpgt_epi64(f->len, _mm256_set1_epi64x(16))) &&
+      !((f->e0[-1] == ' ') | (f->e1[-1] == ' ') | (f->e2[-1] == ' ') | (f->e3[-1] == ' ')) &&
+      !(c && ((f->e0[-1] == c) | (f->e1[-1] == c) | (f->e2[-1] == c) | (f->e3[-1] == c)))) {
+    const __m256i iota = _mm256_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+                                          0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    const __m256i zero = _mm256_setzero_si256(), blank = _mm256_set1_epi8(' ');
+    __m256i sum[2];
+    for (int k = 0; k < 2; k++) {
+      const __m256i x = k ? two128(f->e1 - 16, f->e3 - 16) : two128(f->e0 - 16, f->e2 - 16);
+      const __m256i n = _mm256_shuffle_epi8(k ? _mm256_srli_si256(f->len, 8) : f->len, zero);
+      const __m256i in = _mm256_cmpgt_epi8(_mm256_add_epi8(iota, n), _mm256_set1_epi8(15));
+      const __m256i m = _mm256_and_si256(_mm256_cmpeq_epi8(x, blank), in);
+      const __m256i s = _mm256_sad_epu8(_mm256_sub_epi8(zero, m), zero);
+      sum[k] = _mm256_add_epi64(s, _mm256_unpackhi_epi64(s, s));
+    }
+    f->len = _mm256_sub_epi64(f->len, _mm256_unpacklo_epi64(sum[0], sum[1]));
+    return true;
+  }
+  const __m128i n = _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(f->len, _mm256_setr_epi32(0, 2, 4, 6, 0, 0, 0, 0)));
+  const __m256i quote = _mm256_set1_epi8(d.quote);
+  const uint32_t quotes = d.quote ? ~0u : 0, blanks = d.trim ? ~0u : 0;
+  const uint32_t n0 = undress(f->e0, (uint32_t)_mm_cvtsi128_si32(n), quote, quotes, blanks);
+  const uint32_t n1 = undress(f->e1, (uint32_t)_mm_extract_epi32(n, 1), quote, quotes, blanks);
+  const uint32_t n2 = undress(f->e2, (uint32_t)_mm_extract_epi32(n, 2), quote, quotes, blanks);
+  const uint32_t n3 = undress(f->e3, (uint32_t)_mm_extract_epi32(n, 3), quote, quotes, blanks);
+  f->len = _mm256_setr_epi64x(n0, n1, n2, n3);
+  return true;
+}
+
+// Which of four texts of at most 7 characters, with zeros behind them, are NA strings.
+RF_INLINE __m256i na4(__m256i text, const NaSet& na) {
+  __m256i is = _mm256_setzero_si256();
+  for (int k = 0; k < na.nword; k++) is = _mm256_or_si256(is, _mm256_cmpeq_epi64(text, _mm256_set1_epi64x((int64_t)na.word[k])));
+  return is;
+}
+// The last `len` bytes in front of each end. Nothing if there are more than 8.
+RF_INLINE __m256i tail(const char* e0, const char* e1, const char* e2, const char* e3, __m256i len) {
+  return _mm256_srlv_epi64(four64(e0 - 8, e1 - 8, e2 - 8, e3 - 8),
+                           _mm256_sub_epi64(_mm256_set1_epi64x(64), _mm256_slli_epi64(len, 3)));
+}
+
 // The first `len` bytes of w, with zeros behind them.
 RF_INLINE __m256i head(__m256i w, __m256i len) {
   const __m256i k = _mm256_sub_epi64(_mm256_set1_epi64x(64), _mm256_slli_epi64(len, 3));
@@ -369,10 +498,11 @@ RF_INLINE __m256i head(__m256i w, __m256i len) {
 }
 
 // Four whole numbers of at most 16 characters. False if there is anything else but missing values.
-RF_INLINE bool whole4(const char* buf, const uint32_t* ix, size_t stride, bool cr, __m256i na_text,
-                          bool lz_ok, __m256i* value, __m256i* missing) {
+// With `bare`, there may be blanks and quotes around them.
+RF_INLINE bool whole4(const char* buf, const uint32_t* ix, size_t stride, bool cr, const Dialect& d,
+                          bool lz_ok, const bool bare, __m256i* value, __m256i* missing) {
   Four f;
-  if (!four(buf, ix, stride, cr, &f)) return false;
+  if (!(bare ? four_bare(buf, ix, stride, cr, d, &f) : four(buf, ix, stride, cr, &f))) return false;
   const __m256i iota = _mm256_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
                                         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
   const __m256i zero = _mm256_setzero_si256(), ones = _mm256_set1_epi8(-1);
@@ -397,9 +527,7 @@ RF_INLINE bool whole4(const char* buf, const uint32_t* ix, size_t stride, bool c
   bad = _mm256_or_si256(bad, _mm256_cmpgt_epi64(f.len, _mm256_set1_epi64x(16)));
   *missing = _mm256_cmpeq_epi64(f.len, zero);
   if (__builtin_expect(!none(_mm256_andnot_si256(*missing, bad)), 0)) {
-    const __m256i text = _mm256_srlv_epi64(four64(f.e0 - 8, f.e1 - 8, f.e2 - 8, f.e3 - 8),
-                                           _mm256_sub_epi64(_mm256_set1_epi64x(64), _mm256_slli_epi64(f.len, 3)));
-    *missing = _mm256_or_si256(*missing, _mm256_and_si256(_mm256_cmpeq_epi64(text, na_text), _mm256_cmpgt_epi64(_mm256_set1_epi64x(8), f.len)));
+    *missing = _mm256_or_si256(*missing, na4(tail(f.e0, f.e1, f.e2, f.e3, f.len), d.na));
     if (!none(_mm256_andnot_si256(*missing, bad))) return false;
   }
   const __m256i t = _mm256_madd_epi16(_mm256_packus_epi32(sum[0], sum[1]), _mm256_set1_epi32(0x00012710));
@@ -412,13 +540,13 @@ RF_INLINE bool whole4(const char* buf, const uint32_t* ix, size_t stride, bool c
 
 // Integers of more than 8 characters, such as unix times. Stops at the first four rows that do
 // not fit and returns how many it has done.
-RF_APART size_t ints_wide(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
-                          const Dialect& d, bool lz_ok, int32_t* out) {
-  const __m256i na_text = _mm256_set1_epi64x((int64_t)na_word(d.na));
+RF_INLINE size_t ints_loop(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
+                           const Dialect& d, bool lz_ok, const bool bare, int32_t* out) {
   size_t r = 0;
   for (; r + 4 <= n; r += 4) {
     __m256i v, missing;
-    if (!whole4(buf, ix + r * stride, stride, cr, na_text, lz_ok, &v, &missing)) break;
+    if (bare && r % 64 == 60 && !dressed(buf, ix + r * stride, stride, cr, d)) break;   // plain again: back to ints4()
+    if (!whole4(buf, ix + r * stride, stride, cr, d, lz_ok, bare, &v, &missing)) break;
     const __m256i most = _mm256_set1_epi64x(INT32_MAX), least = _mm256_set1_epi64x(-(int64_t)INT32_MAX);
     const __m256i over = _mm256_or_si256(_mm256_cmpgt_epi64(v, most), _mm256_cmpgt_epi64(least, v));
     if (!none(_mm256_andnot_si256(missing, over))) break;
@@ -428,11 +556,28 @@ RF_APART size_t ints_wide(const char* buf, const uint32_t* ix, size_t stride, si
   }
   return r;
 }
+RF_APART size_t ints_bare(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
+                          const Dialect& d, bool lz_ok, int32_t* out) {
+  return dressed(buf, ix, stride, cr, d) ? ints_loop(buf, ix, stride, n, cr, d, lz_ok, true, out) : 0;
+}
+RF_APART size_t ints_wide(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
+                          const Dialect& d, bool lz_ok, int32_t* out) {
+  const size_t r = ints_loop(buf, ix, stride, n, cr, d, lz_ok, false, out);
+  return r ? r : ints_bare(buf, ix, stride, n, cr, d, lz_ok, out);
+}
+RF_APART size_t i64s_bare(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
+                          const Dialect& d, bool lz_ok, int64_t* out) {
+  if (!dressed(buf, ix, stride, cr, d)) return 0;
+  size_t r = 0;
+  for (__m256i v, missing; r + 4 <= n && !(r % 64 == 60 && !dressed(buf, ix + r * stride, stride, cr, d)) &&
+                           whole4(buf, ix + r * stride, stride, cr, d, lz_ok, true, &v, &missing); r += 4)
+    _mm256_storeu_si256((__m256i*)(out + r), _mm256_blendv_epi8(v, _mm256_set1_epi64x(INT64_MIN), missing));
+  return r;
+}
 #endif
 
 static size_t ints(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
                    const Dialect& d, bool lz_ok, int32_t* out) {
-  RF_CAREFUL(slow_int(s, e, d, lz_ok, out + r))
   size_t r = 0;
 #if defined(RF_AVX2)
   const __m256i na_text = _mm256_set1_epi64x((int64_t)na_word(d.na));
@@ -457,10 +602,8 @@ static size_t ints(const char* buf, const uint32_t* ix, size_t stride, size_t n,
 
 static size_t i64s(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
                    const Dialect& d, bool lz_ok, int64_t* out) {
-  RF_CAREFUL(slow_i64(s, e, d, lz_ok, out + r))
   size_t r = 0;
 #if defined(RF_AVX2)
-  const __m256i na_text = _mm256_set1_epi64x((int64_t)na_word(d.na));
   int misses = 0;
 #endif
   while (r < n) {
@@ -468,12 +611,14 @@ static size_t i64s(const char* buf, const uint32_t* ix, size_t stride, size_t n,
 #if defined(RF_AVX2)
     if (m >= 4) {
       __m256i v, missing;
-      if (whole4(buf, ix + r * stride, stride, cr, na_text, lz_ok, &v, &missing)) {
+      if (whole4(buf, ix + r * stride, stride, cr, d, lz_ok, false, &v, &missing)) {
         _mm256_storeu_si256((__m256i*)(out + r), _mm256_blendv_epi8(v, _mm256_set1_epi64x(INT64_MIN), missing));
         misses = 0;
         r += 4;
         continue;
       }
+      const size_t k = i64s_bare(buf, ix + r * stride, stride, m, cr, d, lz_ok, out + r);
+      if (k) { misses = 0; r += k; continue; }
       m = ++misses < 4 ? 4 : m < 256 ? m : 256;
     }
 #endif
@@ -558,7 +703,7 @@ RF_INLINE __m256i offset4(__m256i text, __m256i* bad) {
 // Four rows of dates YYYY-MM-DD, or of datetimes with at most 8 characters behind the seconds.
 // The fields may all be in quotes. False if anything else is there but missing values.
 RF_INLINE bool times4(const char* buf, const uint32_t* ix, size_t stride, bool cr, char quote,
-                          __m256i na_text, bool clock, double* out) {
+                          const NaSet& na, bool clock, double* out) {
   Four f;
   if (!four(buf, ix, stride, cr, &f)) return false;
   const uint32_t *i0 = ix, *i1 = ix + stride, *i2 = i1 + stride, *i3 = i2 + stride;
@@ -623,7 +768,7 @@ RF_INLINE bool times4(const char* buf, const uint32_t* ix, size_t stride, bool c
   if (__builtin_expect(!none(_mm256_andnot_si256(missing, bad)), 0)) {
     if (q) return false;
     const __m256i text = _mm256_andnot_si256(_mm256_cmpgt_epi64(f.len, _mm256_set1_epi64x(7)), head(four64(s0, s1, s2, s3), f.len));
-    missing = _mm256_or_si256(missing, _mm256_cmpeq_epi64(text, na_text));
+    missing = _mm256_or_si256(missing, na4(text, na));
     if (!none(_mm256_andnot_si256(missing, bad))) return false;
   }
   _mm256_storeu_pd(out, _mm256_blendv_pd(value, _mm256_set1_pd(NA.d), _mm256_castsi256_pd(missing)));
@@ -635,14 +780,13 @@ RF_INLINE size_t times_loop(const char* buf, const uint32_t* ix, size_t stride, 
                             const Dialect& d, const bool clock, double* out) {
   size_t r = 0;
 #if defined(RF_AVX2)
-  const __m256i na_text = _mm256_set1_epi64x((int64_t)na_word(d.na));
   int misses = 0;
 #endif
   while (r < n) {
     size_t m = n - r;
 #if defined(RF_AVX2)
     if (m >= 4) {
-      if (times4(buf, ix + r * stride, stride, cr, d.quote, na_text, clock, out + r)) { misses = 0; r += 4; continue; }
+      if (times4(buf, ix + r * stride, stride, cr, d.quote, d.na, clock, out + r)) { misses = 0; r += 4; continue; }
       m = ++misses < 4 ? 4 : m < 256 ? m : 256;
     }
 #endif
@@ -659,7 +803,6 @@ RF_INLINE size_t times_loop(const char* buf, const uint32_t* ix, size_t stride, 
 
 static size_t times(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
                     const Dialect& d, bool clock, double* out) {
-  RF_CAREFUL(slow_time(s, e, d, clock, out + r))
   return clock ? times_loop(buf, ix, stride, n, cr, d, true, out) : times_loop(buf, ix, stride, n, cr, d, false, out);
 }
 
@@ -785,6 +928,30 @@ static inline uint32_t digit_run(const char* p, uint64_t* v) {
 }
 #endif
 
+RF_APART int bare_dbl(const char* s, const char* e, const Dialect& d, bool lz_ok, double* out) {
+#if !defined(RF_AVX2)
+  const char *a = s, *z = e;
+  if (strip(a, z, d) && a < z) {
+    const uint32_t neg = same(*a, '-');
+    const char* p = a + neg;
+    uint64_t whole, part = 0;
+    const uint32_t before = digit_run(p, &whole);
+    uint32_t after = 0;
+    p += before;
+    if (p < z && *p == d.dec) { after = digit_run(p + 1, &part); p += 1 + after; }
+    if (p == z && before + after - 1 < 18 && (!lead_zero(a + neg) || lz_ok)) {
+      const uint64_t m = whole * (uint64_t)POW10[after] + part;
+      if (m <= MAX_EXACT) {
+        const double v = (double)(int64_t)m / POW10[after];
+        *out = neg ? -v : v;
+        return 0;
+      }
+    }
+  }
+#endif
+  return slow_dbl(s, e, d, lz_ok, out);
+}
+
 static size_t dbls1(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
                    const Dialect& d, bool lz_ok, double* out) {
 #if defined(RF_AVX2)
@@ -836,8 +1003,24 @@ static size_t dbls1(const char* buf, const uint32_t* ix, size_t stride, size_t n
         continue;
       }
     }
+    // Up to 19 digits, and an exponent. Whole numbers above 2^53 are left to slow_dbl().
+    if (before + after - 1 < 18 && (p != e || p != s + neg + before) && !lead_zero(s + neg)) {
+      for (uint32_t c; after - 16 < 3 && (c = (uint32_t)(uint8_t)(*p - '0')) < 10; p++, after++) part = part * 10 + c;
+      int64_t q = 0;
+      if (p < e && (*p | 0x20) == 'e') {
+        const bool minus = p[1] == '-';
+        const char* const x = p + 1 + (minus || p[1] == '+');
+        for (p = x; p < e && p < x + 3 && (uint8_t)(*p - '0') < 10; p++) q = q * 10 + (*p - '0');
+        if (p == x) p = nullptr;
+        if (minus) q = -q;
+      }
+      if (p == e && before + after < 20) {
+        out[r] = make_double(whole * (uint64_t)POW10[after] + part, q - after, neg != 0, false, s, e, d.dec);
+        continue;
+      }
+    }
 #endif
-    if (slow_dbl(s, e, d, lz_ok, out + r)) return r;
+    if (bare_dbl(s, e, d, lz_ok, out + r)) return r;
   }
   return n;
 }
@@ -845,9 +1028,8 @@ static size_t dbls1(const char* buf, const uint32_t* ix, size_t stride, size_t n
 #if defined(RF_AVX2)
 struct Pair { __m256i digits, minus, bad; };   // pairs of 4 digits; where the sign was; errors
 
-// Two fields right aligned in the two halves of x: 16 characters, of which one more may be in front.
-// n has the length of each in every byte of its half.
-RF_INLINE Pair pair16(__m256i x, __m256i n, __m256i vdec, bool lz_ok, const bool longer, uint32_t* p0, uint32_t* p1) {
+// Two fields right aligned in the two halves of x. n has the length of each in every byte of its half.
+RF_INLINE Pair pair16(__m256i x, __m256i n, __m256i vdec, bool lz_ok, uint32_t* p0, uint32_t* p1) {
   const __m256i iota = _mm256_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
                                         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
   Pair r;
@@ -864,8 +1046,7 @@ RF_INLINE Pair pair16(__m256i x, __m256i n, __m256i vdec, bool lz_ok, const bool
   __m256i d = _mm256_shuffle_epi8(dg, two128(DOT[*p0], DOT[*p1]));
   r.bad = _mm256_subs_epu8(d, _mm256_set1_epi8(9));
   if (!lz_ok) {   // a 0 right behind the junk, with another digit after it
-    const __m256i edge = longer ? _mm256_cmpgt_epi8(first, _mm256_set1_epi8(-1)) : _mm256_set1_epi8(-1);
-    __m256i start = _mm256_andnot_si256(junk, _mm256_alignr_epi8(junk, edge, 15));
+    __m256i start = _mm256_andnot_si256(junk, _mm256_alignr_epi8(junk, _mm256_set1_epi8(-1), 15));
     __m256i zero = _mm256_cmpeq_epi8(x, _mm256_set1_epi8('0'));
     __m256i next = _mm256_srli_si256(_mm256_andnot_si256(dot, _mm256_set1_epi8(-1)), 1);
     r.bad = _mm256_or_si256(r.bad, _mm256_and_si256(_mm256_and_si256(start, zero), next));
@@ -875,44 +1056,32 @@ RF_INLINE Pair pair16(__m256i x, __m256i n, __m256i vdec, bool lz_ok, const bool
 }
 
 // Four rows at a time. Returns false when a field is longer than 16 characters, has more
-// than 15 or 16 digits, or is not a plain decimal number or empty. With `longer`, fields may
-// have 17 characters, like 1706704200.123456, if the first one is a digit.
+// than 15 or 16 digits, or is not a plain decimal number or empty. With `bare`, there may be
+// blanks and quotes around them, and any of the short NA strings.
 RF_INLINE bool dbls4(const char* buf, const uint32_t* ix, size_t stride, bool cr, __m256i vdec,
-                         bool empty_na, bool lz_ok, const bool longer, double* out) {
-  const uint32_t *i0 = ix, *i1 = ix + stride, *i2 = i1 + stride, *i3 = i2 + stride;
-  const char* b = buf - 16 - cr;
-  const char *e0 = b + *i0, *e1 = b + *i1, *e2 = b + *i2, *e3 = b + *i3;
-  __m256i pair = _mm256_setr_epi64x((int64_t)load8((const char*)(i0 - 1)), (int64_t)load8((const char*)(i1 - 1)),
-                                    (int64_t)load8((const char*)(i2 - 1)), (int64_t)load8((const char*)(i3 - 1)));
-  const __m256i one = _mm256_set1_epi64x(1), low32 = _mm256_set1_epi64x(0xffffffff);
-  __m256i len = _mm256_sub_epi64(_mm256_srli_epi64(pair, 32), _mm256_and_si256(_mm256_add_epi64(pair, one), low32));
-  if (cr) {
-    if (((e0[16] ^ '\r') | (e1[16] ^ '\r') | (e2[16] ^ '\r') | (e3[16] ^ '\r')) != 0) return false;
-    len = _mm256_sub_epi64(len, one);
-  }
-  __m256i bad = _mm256_cmpgt_epi64(len, _mm256_set1_epi64x(16 + longer));
+                         const Dialect& d, bool lz_ok, const bool bare, double* out) {
+  Four f;
+  if (!(bare ? four_bare(buf, ix, stride, cr, d, &f) : four(buf, ix, stride, cr, &f))) return false;
+  const char *e0 = f.e0 - 16, *e1 = f.e1 - 16, *e2 = f.e2 - 16, *e3 = f.e3 - 16;
+  const __m256i len = f.len;
+  __m256i bad = _mm256_cmpgt_epi64(len, _mm256_set1_epi64x(16));
   // Rows 0 and 2 go together, and 1 and 3, so that unpacking restores the order.
   const __m256i spread = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                                           0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
   uint32_t p0, p1, p2, p3;
-  Pair x = pair16(two128(e0, e2), _mm256_shuffle_epi8(len, spread), vdec, lz_ok, longer, &p0, &p2);
-  Pair y = pair16(two128(e1, e3), _mm256_shuffle_epi8(_mm256_srli_si256(len, 8), spread), vdec, lz_ok, longer, &p1, &p3);
-  bad = _mm256_or_si256(bad, _mm256_or_si256(x.bad, y.bad));
+  Pair x = pair16(two128(e0, e2), _mm256_shuffle_epi8(len, spread), vdec, lz_ok, &p0, &p2);
+  Pair y = pair16(two128(e1, e3), _mm256_shuffle_epi8(_mm256_srli_si256(len, 8), spread), vdec, lz_ok, &p1, &p3);
   __m256i t = _mm256_madd_epi16(_mm256_packus_epi32(x.digits, y.digits), _mm256_set1_epi32(0x00012710));
   __m256i m = _mm256_add_epi64(_mm256_mul_epu32(t, _mm256_set1_epi64x(100000000)), _mm256_srli_epi64(t, 32));
-  if (longer) {   // the digit in front counts 10^15, provided that the mark is among the others
-    const __m256i has = _mm256_cmpeq_epi64(len, _mm256_set1_epi64x(17));
-    const __m256i lead = _mm256_and_si256(has, _mm256_setr_epi64x((uint8_t)(e0[-1] - '0'), (uint8_t)(e1[-1] - '0'),
-                                                                  (uint8_t)(e2[-1] - '0'), (uint8_t)(e3[-1] - '0')));
-    const __m256i at = _mm256_setr_epi64x(p0, p1, p2, p3), zero = _mm256_setzero_si256();
-    __m256i no = _mm256_or_si256(_mm256_cmpgt_epi64(lead, _mm256_set1_epi64x(9)), _mm256_cmpeq_epi64(at, _mm256_set1_epi64x(16)));
-    if (!lz_ok) no = _mm256_or_si256(no, _mm256_andnot_si256(_mm256_cmpeq_epi64(at, zero), _mm256_cmpeq_epi64(lead, zero)));
-    bad = _mm256_or_si256(bad, _mm256_and_si256(no, has));
-    const __m256i high = _mm256_mul_epu32(lead, _mm256_set1_epi64x(10000000));
-    m = _mm256_add_epi64(m, _mm256_mul_epu32(high, _mm256_set1_epi64x(100000000)));
-  }
   bad = _mm256_or_si256(bad, _mm256_srli_epi64(m, 52));
-  if (!_mm256_testz_si256(bad, bad)) return false;
+  int missing = 0;
+  if (!none(_mm256_or_si256(bad, _mm256_or_si256(x.bad, y.bad)))) {
+    if (!bare) return false;
+    bad = _mm256_or_si256(bad, _mm256_or_si256(_mm256_unpacklo_epi64(x.bad, y.bad), _mm256_unpackhi_epi64(x.bad, y.bad)));
+    const __m256i na = na4(tail(e0 + 16, e1 + 16, e2 + 16, e3 + 16, len), d.na);
+    if (!none(_mm256_andnot_si256(na, bad))) return false;
+    missing = _mm256_movemask_pd(_mm256_castsi256_pd(na));
+  }
   // Exact conversion of integers below 2^52, then one correctly rounded division.
   const __m256i magic = _mm256_set1_epi64x(0x4330000000000000);
   __m256d v = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_or_si256(m, magic)), _mm256_castsi256_pd(magic));
@@ -921,17 +1090,25 @@ RF_INLINE bool dbls4(const char* buf, const uint32_t* ix, size_t stride, bool cr
   const __m256i zero = _mm256_setzero_si256();
   __m256i sign = _mm256_andnot_si256(_mm256_cmpeq_epi64(minus, zero), _mm256_set1_epi64x(INT64_MIN));
   _mm256_storeu_pd(out, _mm256_or_pd(v, _mm256_castsi256_pd(sign)));
-  int zeros = _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(m, zero)));
+  int zeros = _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(m, zero))) | missing;
   while (zeros) {   // 0, but also an empty field, "-" or "."
     int k = __builtin_ctz((unsigned)zeros);
     zeros &= zeros - 1;
     const uint32_t* i = ix + (size_t)k * stride;
     const char *s = buf + (uint32_t)(i[-1] + 1), *e = buf + *i - cr;
-    if (s == e) {
-      if (!empty_na) return false;
+    if (bare) {
+      e = (k & 2 ? (k & 1 ? e3 : e2) : (k & 1 ? e1 : e0)) + 16;
+      int64_t n[4];
+      _mm256_storeu_si256((__m256i*)n, len);
+      s = e - n[k];
+    }
+    if (s == e || missing >> k & 1) {
       out[k] = NA.d;
     } else if (below(9, (uint8_t)(e[-1] - '0')) && (e - s == 1 || below(9, (uint8_t)(e[-2] - '0')))) {
-      return false;
+      if (!bare) return false;
+      const __m256i na = na4(tail(e0 + 16, e1 + 16, e2 + 16, e3 + 16, len), d.na);
+      if (!(_mm256_movemask_pd(_mm256_castsi256_pd(na)) >> k & 1)) return false;
+      out[k] = NA.d;
     }
   }
   return true;
@@ -939,29 +1116,200 @@ RF_INLINE bool dbls4(const char* buf, const uint32_t* ix, size_t stride, bool cr
 #endif
 
 #if defined(RF_AVX2)
-RF_APART size_t dbls_longer(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
-                            const Dialect& d, bool lz_ok, double* out) {
+RF_APART size_t dbls_bare(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
+                          const Dialect& d, bool lz_ok, double* out) {
+  if (!dressed(buf, ix, stride, cr, d)) return 0;
   const __m256i vdec = _mm256_set1_epi8(d.dec);
   size_t r = 0;
-  while (r + 4 <= n && dbls4(buf, ix + r * stride, stride, cr, vdec, d.empty_na, lz_ok, true, out + r)) r += 4;
+  while (r + 4 <= n && !(r % 64 == 60 && !dressed(buf, ix + r * stride, stride, cr, d)) &&
+         dbls4(buf, ix + r * stride, stride, cr, vdec, d, lz_ok, true, out + r)) r += 4;
   return r;
+}
+
+// For numbers with the mark `at` characters after the start of the last 23 (23: there is none),
+// the power of ten to divide by. Index less by the exponent, if any.
+static const double DIVIDE[46] = {
+  1e22, 1e21, 1e20, 1e19, 1e18, 1e17, 1e16, 1e15, 1e14, 1e13, 1e12, 1e11, 1e10, 1e9, 1e8, 1e7, 1e6, 1e5, 1e4, 1e3, 1e2, 1e1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+static const double TIMES[46] = {
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22, 0};
+
+// Like dbls4(), for up to 19 digits, and with `sci` also for exponents of two digits, as in
+// 1.5e-07. The 23 characters behind the sign come in two parts: the last 16, and those in front.
+// *plain counts the fours in a row that dbls4() could have done.
+RF_INLINE bool wide4(const char* buf, const uint32_t* ix, size_t stride, bool cr, const Dialect& dia,
+                     bool lz_ok, const bool sci, uint32_t* plain, double* out) {
+  Four f;
+  if (!four(buf, ix, stride, cr, &f)) return false;
+  const uint32_t *i0 = ix, *i1 = ix + stride, *i2 = i1 + stride, *i3 = i2 + stride;
+  const __m256i text = four64(buf + (uint32_t)(i0[-1] + 1), buf + (uint32_t)(i1[-1] + 1),
+                              buf + (uint32_t)(i2[-1] + 1), buf + (uint32_t)(i3[-1] + 1));
+  const __m256i zero = _mm256_setzero_si256(), ones = _mm256_set1_epi8(-1), nine = _mm256_set1_epi8(9);
+  const __m256i vdec = _mm256_set1_epi8(dia.dec), low32 = _mm256_set1_epi64x(0xffffffff), low8 = _mm256_set1_epi64x(0xff);
+  const __m256i neg = _mm256_cmpeq_epi64(_mm256_and_si256(text, low8), _mm256_set1_epi64x('-'));
+  __m256i n = _mm256_add_epi64(f.len, neg);                       // characters behind the sign
+  const __m256i is_na = na4(head(text, f.len), dia.na);
+  __m256i missing = is_na, odd = _mm256_or_si256(is_na, _mm256_cmpgt_epi64(f.len, _mm256_set1_epi64x(16)));
+  missing = _mm256_or_si256(missing, _mm256_cmpeq_epi64(f.len, zero));
+  __m256i bad = zero, power = zero, with_exp = zero;
+  if (!lz_ok) {   // a first digit 0 with another one behind it
+    const __m256i two = _mm256_srlv_epi64(text, _mm256_and_si256(neg, _mm256_set1_epi64x(8)));
+    const __m256i x = _mm256_and_si256(_mm256_xor_si256(two, _mm256_set1_epi8('0')), _mm256_set1_epi64x(0xffff));
+    bad = _mm256_cmpeq_epi64(_mm256_subs_epu8(x, _mm256_set1_epi64x(0x0900)), zero);
+  }
+  if (sci) {
+    const __m256i x = _mm256_xor_si256(_mm256_srli_epi64(four64(f.e0 - 8, f.e1 - 8, f.e2 - 8, f.e3 - 8), 32),
+                                       _mm256_set1_epi64x(0x30302b65));   // e+00
+    const __m256i sign = _mm256_and_si256(x, _mm256_set1_epi64x(0xff00));
+    const __m256i minus = _mm256_cmpeq_epi64(sign, _mm256_set1_epi64x(('+' ^ '-') << 8));
+    __m256i is = _mm256_cmpeq_epi64(_mm256_subs_epu8(_mm256_and_si256(x, _mm256_set1_epi64x(0xffff00df)), _mm256_set1_epi64x(0x09090000)), zero);
+    is = _mm256_and_si256(is, _mm256_or_si256(minus, _mm256_cmpeq_epi64(sign, zero)));
+    is = _mm256_and_si256(is, _mm256_cmpgt_epi64(n, _mm256_set1_epi64x(4)));
+    odd = _mm256_or_si256(odd, is);
+    with_exp = is;
+    n = _mm256_sub_epi64(n, _mm256_and_si256(is, _mm256_set1_epi64x(4)));
+    const unsigned k = (unsigned)_mm256_movemask_pd(_mm256_castsi256_pd(is));
+    f.e0 -= (k & 1) * 4; f.e1 -= (k & 2) * 2; f.e2 -= k & 4; f.e3 -= (k & 8) / 2;
+    power = _mm256_and_si256(is, _mm256_srli_epi64(_mm256_maddubs_epi16(x, _mm256_set1_epi64x(0x010a0000)), 16));
+    power = _mm256_sub_epi64(_mm256_xor_si256(power, minus), minus);
+  }
+  *plain = (*plain + 1) & (uint32_t)-(int32_t)none(odd);
+  bad = _mm256_or_si256(bad, _mm256_cmpgt_epi64(n, _mm256_set1_epi64x(23)));
+
+  // The last 16. Rows 0 and 2 go together, and 1 and 3.
+  const __m256i iota = _mm256_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+                                        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+  __m256i dots[2], sum[2], wrong[2];
+  uint32_t mark[2];
+  for (int k = 0; k < 2; k++) {
+    const __m256i x = k ? two128(f.e1 - 16, f.e3 - 16) : two128(f.e0 - 16, f.e2 - 16);
+    const __m256i len = _mm256_shuffle_epi8(k ? _mm256_srli_si256(n, 8) : n, zero);
+    const __m256i front = _mm256_cmpgt_epi8(_mm256_sub_epi8(_mm256_set1_epi8(16), len), iota);
+    dots[k] = _mm256_andnot_si256(front, _mm256_cmpeq_epi8(x, vdec));
+    const uint32_t m = mark[k] = (uint32_t)_mm256_movemask_epi8(dots[k]);
+    const __m256i d = _mm256_shuffle_epi8(_mm256_andnot_si256(front, _mm256_sub_epi8(x, _mm256_set1_epi8('0'))),
+                                          two128(DOT[__builtin_ctz(m | 0x10000)], DOT[__builtin_ctz((m >> 16) | 0x10000)]));
+    wrong[k] = _mm256_subs_epu8(d, nine);
+    sum[k] = _mm256_madd_epi16(_mm256_maddubs_epi16(d, _mm256_set1_epi16(0x010a)), _mm256_set1_epi32(0x00010064));
+  }
+  bad = _mm256_or_si256(bad, _mm256_or_si256(_mm256_unpacklo_epi64(wrong[0], wrong[1]), _mm256_unpackhi_epi64(wrong[0], wrong[1])));
+  const __m256i t = _mm256_madd_epi16(_mm256_packus_epi32(sum[0], sum[1]), _mm256_set1_epi32(0x00012710));
+  __m256i m = _mm256_add_epi64(_mm256_mul_epu32(t, _mm256_set1_epi64x(100000000)), _mm256_srli_epi64(t, 32));
+
+  // Those in front, as 8 digits. If the mark is one of them, the digits before it move up.
+  const __m256i x = four64(f.e0 - 24, f.e1 - 24, f.e2 - 24, f.e3 - 24);
+  const __m256i keep = _mm256_sllv_epi64(ones, _mm256_sub_epi64(_mm256_set1_epi64x(24 * 8), _mm256_slli_epi64(n, 3)));
+  const __m256i dot = _mm256_and_si256(_mm256_cmpeq_epi8(x, vdec), keep), no_dot = _mm256_cmpeq_epi64(dot, zero);
+  const __m256i bit = _mm256_and_si256(dot, _mm256_sub_epi64(zero, dot));                       // the lowest one
+  __m256i d = _mm256_and_si256(_mm256_xor_si256(x, _mm256_set1_epi8('0')), keep);
+  d = _mm256_andnot_si256(_mm256_sub_epi64(_mm256_slli_epi64(bit, 8), bit), d);
+  const __m256i up = _mm256_and_si256(d, _mm256_andnot_si256(no_dot, _mm256_add_epi64(bit, ones)));
+  d = _mm256_add_epi64(_mm256_sub_epi64(d, up), _mm256_slli_epi64(up, 8));
+  const __m256i s = _mm256_madd_epi16(_mm256_maddubs_epi16(d, _mm256_set1_epi16(0x010a)), _mm256_set1_epi32(0x00010064));
+  const __m256i high = _mm256_srli_epi64(s, 32);
+  // No more than 921, so that all digits together stay below 2^63.
+  bad = _mm256_or_si256(bad, _mm256_or_si256(_mm256_subs_epu8(d, nine), _mm256_and_si256(s, low32)));
+  bad = _mm256_or_si256(bad, _mm256_cmpgt_epi64(high, _mm256_set1_epi64x(921)));
+  // One mark at most, and at least one digit.
+  const __m256i no_dot16 = _mm256_cmpeq_epi64(_mm256_or_si256(_mm256_unpacklo_epi64(dots[0], dots[1]), _mm256_unpackhi_epi64(dots[0], dots[1])), zero);
+  bad = _mm256_or_si256(bad, _mm256_andnot_si256(_mm256_or_si256(no_dot, no_dot16), ones));
+  bad = _mm256_or_si256(bad, _mm256_cmpgt_epi64(_mm256_set1_epi64x(2), _mm256_sub_epi64(n, _mm256_and_si256(no_dot, no_dot16))));
+  if (__builtin_expect(!none(_mm256_andnot_si256(missing, bad)), 0)) return false;
+  // The last 16 have only 15 digits when the mark is there.
+  const __m256i unit = _mm256_blendv_epi8(_mm256_set1_epi64x(1000000000000000), _mm256_set1_epi64x(10000000000000000), no_dot16);
+  m = _mm256_add_epi64(m, _mm256_add_epi64(_mm256_mul_epu32(high, unit), _mm256_slli_epi64(_mm256_mul_epu32(high, _mm256_srli_epi64(unit, 32)), 32)));
+
+  const uint32_t at = (uint32_t)_mm256_movemask_epi8(dot), a = mark[0], b = mark[1];
+#define RF_AT(front, back) __builtin_ctz(((front) & 0xff) >> 1 | (back) << 7 | 1u << 23)
+  int64_t p0 = RF_AT(at, a & 0xffff), p1 = RF_AT(at >> 8, b & 0xffff), p2 = RF_AT(at >> 16, a >> 16), p3 = RF_AT(at >> 24, b >> 16);
+#undef RF_AT
+  unsigned redo = 0;                         // what has to be done one by one
+  int64_t q[4] = {p0, p1, p2, p3};           // 22 more than the exponent
+  if (sci) {
+    // 22 where no power is needed. Without a mark p is 23, but should be 22 too.
+    int64_t e[4];
+    _mm256_storeu_si256((__m256i*)e, power);
+    p0 += e[0] - (p0 == 23); p1 += e[1] - (p1 == 23); p2 += e[2] - (p2 == 23); p3 += e[3] - (p3 == 23);
+    redo = (unsigned)((uint64_t)p0 > 44) | (unsigned)((uint64_t)p1 > 44) << 1 | (unsigned)((uint64_t)p2 > 44) << 2 | (unsigned)((uint64_t)p3 > 44) << 3;
+    q[0] = p0; q[1] = p1; q[2] = p2; q[3] = p3;
+    if (redo) { p0 = (redo & 1) ? 45 : p0; p1 = (redo & 2) ? 45 : p1; p2 = (redo & 4) ? 45 : p2; p3 = (redo & 8) ? 45 : p3; }
+  }
+  const __m256d by = _mm256_setr_pd(DIVIDE[p0], DIVIDE[p1], DIVIDE[p2], DIVIDE[p3]);
+  __m256d v;
+  const __m256i many = _mm256_andnot_si256(missing, _mm256_srli_epi64(m, 52));
+  if (none(many)) {
+    const __m256i magic = _mm256_set1_epi64x(0x4330000000000000);
+    v = _mm256_div_pd(_mm256_sub_pd(_mm256_castsi256_pd(_mm256_or_si256(m, magic)), _mm256_castsi256_pd(magic)), by);
+  } else {
+    // Whole numbers above 2^53 lose digits as double. An exponent does not count as whole.
+    const __m256i whole = _mm256_andnot_si256(_mm256_or_si256(missing, with_exp), _mm256_and_si256(no_dot, no_dot16));
+    if (!none(_mm256_and_si256(whole, _mm256_cmpgt_epi64(m, _mm256_set1_epi64x((int64_t)MAX_EXACT))))) big_whole = true;
+    // More digits than a double holds: m = h + l exactly, and the quotient is v1 plus a small c.
+    const __m256i lift = _mm256_set1_epi64x(0x4530000000000000), magic = _mm256_set1_epi64x(0x4330000000000000);
+    const __m256d h1 = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_or_si256(_mm256_srli_epi64(m, 32), lift)), _mm256_castsi256_pd(lift));
+    const __m256d l1 = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_or_si256(_mm256_and_si256(m, low32), magic)), _mm256_castsi256_pd(magic));
+    const __m256d h = _mm256_add_pd(h1, l1), l = _mm256_sub_pd(l1, _mm256_sub_pd(h, h1));
+    const __m256d v1 = _mm256_div_pd(h, by);
+    const __m256d c = _mm256_div_pd(_mm256_add_pd(_mm256_fnmadd_pd(v1, by, h), l), by);
+    // c is right to 2^-51 of itself. See whether that could make a difference to the sum.
+    const __m256d slack = _mm256_mul_pd(c, _mm256_set1_pd(0x1p-50));
+    v = _mm256_add_pd(v1, _mm256_add_pd(c, slack));
+    redo |= (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(v, _mm256_add_pd(v1, _mm256_sub_pd(c, slack)), _CMP_NEQ_UQ));
+    if (sci) redo |= (unsigned)_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(many, zero))) &
+                     ((p0 > 22) | (p1 > 22) << 1 | (p2 > 22) << 2 | (p3 > 22) << 3);
+  }
+  if (sci) v = _mm256_mul_pd(v, _mm256_setr_pd(TIMES[p0], TIMES[p1], TIMES[p2], TIMES[p3]));
+  v = _mm256_or_pd(v, _mm256_castsi256_pd(_mm256_slli_epi64(neg, 63)));
+  _mm256_storeu_pd(out, _mm256_blendv_pd(v, _mm256_set1_pd(NA.d), _mm256_castsi256_pd(missing)));
+  redo &= ~(unsigned)_mm256_movemask_pd(_mm256_castsi256_pd(missing));
+  if (__builtin_expect(redo != 0, 0)) {
+    uint64_t w[4];
+    _mm256_storeu_si256((__m256i*)w, m);
+    for (; redo; redo &= redo - 1) {
+      const int k = __builtin_ctz(redo);
+      const uint32_t* i = ix + (size_t)k * stride;
+      const char *b = buf + (uint32_t)(i[-1] + 1), *e = buf + *i - cr;
+      out[k] = make_double(w[k], q[k] - (sci || q[k] < 23 ? 22 : 23), *b == '-', false, b, e, dia.dec);
+    }
+  }
+  return true;
+}
+
+// Stops at the first four rows that do not fit and returns how many it has done. Also stops after
+// a while without anything that needs it.
+RF_INLINE size_t wide_loop(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
+                           const Dialect& d, bool lz_ok, const bool sci, double* out) {
+  size_t r = 0;
+  for (uint32_t plain = 0; r + 4 <= n && plain < 8; r += 4)
+    if (!wide4(buf, ix + r * stride, stride, cr, d, lz_ok, sci, &plain, out + r)) break;
+  return r;
+}
+RF_APART size_t dbls_sci(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
+                         const Dialect& d, bool lz_ok, double* out) {
+  return wide_loop(buf, ix, stride, n, cr, d, lz_ok, true, out);
+}
+RF_APART size_t dbls_wide(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
+                          const Dialect& d, bool lz_ok, double* out) {
+  size_t r = wide_loop(buf, ix, stride, n, cr, d, lz_ok, false, out);
+  if (!r) r = dbls_sci(buf, ix, stride, n, cr, d, lz_ok, out);
+  return r ? r : dbls_bare(buf, ix, stride, n, cr, d, lz_ok, out);
 }
 #endif
 
 static size_t dbls(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
                    const Dialect& d, bool lz_ok, double* out) {
-  RF_CAREFUL(slow_dbl(s, e, d, lz_ok, out + r))
   size_t r = 0;
 #if defined(RF_AVX2)
   const __m256i vdec = _mm256_set1_epi8(d.dec);
   int misses = 0;
   while (r + 4 <= n) {
-    if (dbls4(buf, ix + r * stride, stride, cr, vdec, d.empty_na, lz_ok, false, out + r)) {
+    if (dbls4(buf, ix + r * stride, stride, cr, vdec, d, lz_ok, false, out + r)) {
       misses = 0;
       r += 4;
       continue;
     }
-    size_t k = dbls_longer(buf, ix + r * stride, stride, n - r, cr, d, lz_ok, out + r);
+    size_t k = dbls_wide(buf, ix + r * stride, stride, n - r, cr, d, lz_ok, out + r);
     if (k) { misses = 0; r += k; continue; }
     size_t m = ++misses < 4 ? 4 : n - r < 256 ? n - r : 256;
     k = dbls1(buf, ix + r * stride, stride, m, cr, d, lz_ok, out + r);

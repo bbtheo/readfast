@@ -523,7 +523,7 @@ static SEXP read_body(void* data) {
       if (!*p) continue;
       NaSet& z = e.d.na;
       if (z.n == 32) throw Error{"At most 32 values can be given in na."};
-      z.add(p);
+      z.add(p, e.d.quote);
     }
     for (R_xlen_t i = 0; i < XLENGTH(sel); i++) s.select.push_back(CHAR(STRING_ELT(sel, i)));
     for (R_xlen_t i = 0; i < XLENGTH(ty); i++) s.ttypes.push_back(INTEGER(ty)[i]);
@@ -675,8 +675,8 @@ static void pick_kernels(bool simd) {
   K = &kernels_base;
 #ifdef RF_HAVE_AVX2
   __builtin_cpu_init();
-  if (simd && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi") && __builtin_cpu_supports("bmi2") &&
-      __builtin_cpu_supports("popcnt")) K = &kernels_avx2;
+  if (simd && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("bmi") &&
+      __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("popcnt")) K = &kernels_avx2;
 #else
   (void)simd;
 #endif

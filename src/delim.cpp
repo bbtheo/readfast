@@ -206,6 +206,7 @@ void Engine::detect() {
     named(i, [&] { detect_first(w, i); });
     if (!cols.empty() || files[i].start < files[i].size) break;
   }
+  d.na.read_values(d.dec);
   std::vector<uint32_t> rest;
   for (uint32_t k = i + 1; k < n; k++) rest.push_back(k);
   if (!rest.empty()) each_file(rest, [&](Worker& v, uint32_t k) { detect_other(v, k, i); });
@@ -679,11 +680,33 @@ void Engine::widths() {
   const char* e = f.buf + (ix)[0];                         \
   if (cr) e -= e[-1] == '\r';
 
-static inline bool missing(const char*& s, const char*& e, const Dialect& d) {
-  if (s == e && d.empty_na) return true;
+// Missing values such as -999 have been read as numbers or dates. Only where the value is that
+// of one of them does the text have to be looked at.
+template <class T, class U>
+static __attribute__((noinline)) void drop_na(const Fields& f, const uint32_t* ix, size_t stride, size_t n, bool cr,
+                    const Dialect& d, const U* na, int nna, T missing, T* v) {
+  for (int k = 0; k < nna; k++) {
+    const T x = (T)na[k];
+    if ((U)x != na[k]) continue;   // out of range
+    for (size_t r = 0; r < n; r += 8) {
+      const size_t m = std::min<size_t>(8, n - r);
+      unsigned hit = 0;
+      if (m == 8) for (int i = 0; i < 8; i++) hit |= (unsigned)(v[r + i] == x);
+      else for (size_t i = 0; i < m; i++) hit |= (unsigned)(v[r + i] == x);
+      if (__builtin_expect(!hit, 1)) continue;
+      for (size_t i = r; i < r + m; i++) {
+        if (v[i] != x) continue;
+        FIELD(ix + i * stride)
+        if (is_na(s, e, d)) v[i] = missing;
+      }
+    }
+  }
+}
+
+static bool loses_digits(const char* s, const char* e, const Dialect& d) {
   bool q;
-  if (strip_field(s, e, d, &q) || s == e) return true;
-  return q && d.na.has(s, (size_t)(e - s));
+  Num n;
+  return !strip_field(s, e, d, &q) && parse_num(s, e, d.dec, &n) && num_type(n, true) == T_STR;
 }
 
 // Parses rows [from, nrow) of column j as type t. Returns the first row that does not fit.
@@ -693,23 +716,34 @@ size_t Engine::typed(Type t, const Fields& f, size_t j, size_t from, bool lz, vo
   const bool cr = f.cr && j + 1 == stride;
   size_t r = from;
   switch (t) {
-    case T_INT:
-      return from + K->ints(f.buf, ix, stride, n - from, cr, d, lz, (int32_t*)dest + from);
+    case T_INT: {
+      int32_t* v = (int32_t*)dest + from;
+      const size_t k = K->ints(f.buf, ix, stride, n - from, cr, d, lz, v);
+      drop_na(f, ix, stride, k, cr, d, d.na.ints, d.na.nint, NA.i, v);
+      return from + k;
+    }
     case T_DBL: {
-      const size_t end = from + K->dbls(f.buf, ix, stride, n - from, cr, d, lz, (double*)dest + from);
+      double* v = (double*)dest;
+      const size_t end = from + K->dbls(f.buf, ix, stride, n - from, cr, d, lz, v + from);
+      drop_na(f, ix, stride, end - from, cr, d, d.na.num, d.na.nnum, NA.d, v + from);
       if (big_whole) {
         big_whole = false;
-        if (d.big_char && !lz) {   // such numbers make the column text
-          const double* v = (const double*)dest;
-          for (; r < end; r++, ix += stride)
-            if (v[r] >= (double)MAX_EXACT || v[r] <= -(double)MAX_EXACT) { FIELD(ix) if (classify(s, e, d) == T_STR) return r; }
-        } else if (col && !col->forced) col->inexact = true;
+        if (d.big_char ? !lz : col && !col->forced)
+          for (; r < end; r++, ix += stride) {
+            if (!(v[r] >= (double)MAX_EXACT || v[r] <= -(double)MAX_EXACT)) continue;
+            FIELD(ix)
+            if (!loses_digits(s, e, d)) continue;
+            if (d.big_char) return r;   // such numbers make the column text
+            col->inexact = true;
+            break;
+          }
       }
       return end;
     }
     case T_I64: {
       int64_t* v = (int64_t*)dest;   // written as integers, then turned into doubles in place
       const size_t end = from + K->i64s(f.buf, ix, stride, n - from, cr, d, lz, v + from);
+      drop_na(f, ix, stride, end - from, cr, d, d.na.ints, d.na.nint, INT64_MIN, v + from);
       if (opt.big == BIG_INT64 || (col && col->forced)) return end;
       for (; r < end; r++) {
         int64_t x;
@@ -726,14 +760,19 @@ size_t Engine::typed(Type t, const Fields& f, size_t j, size_t from, bool lz, vo
     case T_BOOL:
       return from + K->bools(f.buf, ix, stride, n - from, cr, d, false, (int32_t*)dest + from);
     case T_DATE:
-    case T_DTTM:
-      return from + K->times(f.buf, ix, stride, n - from, cr, d, t == T_DTTM, (double*)dest + from);
+    case T_DTTM: {
+      double* v = (double*)dest + from;
+      const size_t k = K->times(f.buf, ix, stride, n - from, cr, d, t == T_DTTM, v);
+      if (t == T_DTTM) drop_na(f, ix, stride, k, cr, d, d.na.dttm, d.na.ndttm, NA.d, v);
+      else drop_na(f, ix, stride, k, cr, d, d.na.date, d.na.ndate, NA.d, v);
+      return from + k;
+    }
     default:   // T_NA
       if (d.empty_na) return from + K->bools(f.buf, ix, stride, n - from, cr, d, true, (int32_t*)dest + from);
       for (; r < n; r++, ix += stride) {
         FIELD(ix)
         const bool blank = s == e && !d.empty_na;
-        if (!missing(s, e, d)) return r;
+        if (!is_na(s, e, d)) return r;
         if (blank && col && !col->blank) col->blank = true;
         ((int32_t*)dest)[r] = NA.i;
       }

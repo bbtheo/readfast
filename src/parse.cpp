@@ -144,7 +144,7 @@ bool parse_num(const char* s, const char* e, char dec, Num* out) {
   out->is_int = plain && q == 0 && m <= (uint64_t)INT64_MAX;
   if (out->is_int) {
     out->i = neg ? -(int64_t)m : (int64_t)m;
-    out->d = (double)out->i;
+    out->d = neg ? -(double)m : (double)m;   // keeps the sign of -0
   } else {
     out->d = make_double(m, q, neg, trunc, s, e, dec);
   }
@@ -281,6 +281,24 @@ static inline bool typed_na(const char*& s, const char*& e, const Dialect& d) {
   if (strip_field(s, e, d, &q)) return true;
   if (!q) return s == e;
   return s == e || d.na.has(s, (size_t)(e - s));
+}
+
+bool is_na(const char* s, const char* e, const Dialect& d) { return typed_na(s, e, d); }
+
+void NaSet::read_values(char dec) {
+  nint = nnum = ndate = ndttm = 0;
+  for (int i = 0; value && i < n; i++) {
+    Num x;
+    if (parse_num(s[i], s[i] + len[i], dec, &x)) {
+      num[nnum++] = x.d;
+      if (x.is_int) ints[nint++] = x.i;
+    }
+    std::string t(s[i], len[i]);
+    t.append(32, '\0');   // the date parsers read past the end
+    const char *b = t.data(), *z = b + len[i];
+    ndate += parse_date(b, z, date + ndate);
+    ndttm += parse_dttm(b, z, dttm + ndttm);
+  }
 }
 
 Type num_type(const Num& n, bool big_char) {

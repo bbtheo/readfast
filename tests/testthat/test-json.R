@@ -98,3 +98,8 @@ test_that("NUL bytes in JSON are an error when reading", {
   x[which(x == charToRaw("x"))[9000]] <- as.raw(0)
   expect_error(read_fast(x), "NUL byte")
 })
+
+test_that("lines of blanks are found beyond the first 512 bytes", {
+  x <- paste0(strrep('{"a": 1, "b": "xyz"}\n', 200), "   \n", strrep('{"a": 2, "b": "xyz"}\n', 200))
+  expect_equal(read_fast(charToRaw(x))$a, rep(1:2, each = 200))
+})
