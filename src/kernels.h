@@ -233,8 +233,8 @@ static inline bool digits16(const char* p, uint32_t nd, uint64_t* v) {
 
 // The loops for missing values that would pass for a number or date, such as -999: every
 // field has to be compared with them first.
-#define RF_CAREFUL(slow)                                    \
-  if (__builtin_expect(d.na.value, 0)) {                    \
+#define RF_CAREFUL_IF(when, slow)                                    \
+  if (__builtin_expect(when, 0)) {                    \
     for (size_t r = 0; r < n; r++, ix += stride) {          \
       const char* s = buf + (uint32_t)(ix[-1] + 1);         \
       const char* e = buf + ix[0];                          \
@@ -243,6 +243,8 @@ static inline bool digits16(const char* p, uint32_t nd, uint64_t* v) {
     }                                                       \
     return n;                                               \
   }
+
+#define RF_CAREFUL(slow) RF_CAREFUL_IF(d.na.value, slow)
 
 static size_t ints1(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
                    const Dialect& d, bool lz_ok, int32_t* out) {
@@ -274,6 +276,14 @@ static size_t ints1(const char* buf, const uint32_t* ix, size_t stride, size_t n
     if (slow_int(s, e, d, lz_ok, out + r)) return r;
   }
   return n;
+}
+
+// The first NA string as a number, for comparison with a whole field.
+static inline uint64_t na_word(const NaSet& na) {
+  if (!na.n || na.len[0] > 7) return 0x100;   // has a NUL byte in front of another one, so no field equals it
+  uint64_t w = 0;
+  memcpy(&w, na.s[0], na.len[0]);
+  return w;
 }
 
 #if defined(RF_AVX2)
@@ -323,13 +333,6 @@ static inline bool ints4(const char* buf, const uint32_t* ix, size_t stride, boo
   return true;
 }
 
-// The first NA string as a number, for comparison with a whole field.
-static inline uint64_t na_word(const NaSet& na) {
-  if (!na.n || na.len[0] > 7) return ~(uint64_t)0;
-  uint64_t w = 0;
-  memcpy(&w, na.s[0], na.len[0]);
-  return w;
-}
 #endif
 
 #if defined(RF_AVX2)
@@ -658,6 +661,65 @@ static size_t times(const char* buf, const uint32_t* ix, size_t stride, size_t n
                     const Dialect& d, bool clock, double* out) {
   RF_CAREFUL(slow_time(s, e, d, clock, out + r))
   return clock ? times_loop(buf, ix, stride, n, cr, d, true, out) : times_loop(buf, ix, stride, n, cr, d, false, out);
+}
+
+// ---- logicals ----
+// With no_values only missing ones will do.
+static size_t bools(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
+                    const Dialect& d, bool no_values, int32_t* out) {
+  RF_CAREFUL_IF(d.na.logical, slow_bool(s, e, d, no_values, out + r))
+  static const char* const words[6] = {"TRUE\0\0\0", "true\0\0\0", "True\0\0\0", "FALSE\0\0", "false\0\0", "False\0\0"};
+  const uint64_t na_text = na_word(d.na);
+  size_t r = 0;
+#if defined(RF_AVX2)
+  const __m256i na4 = _mm256_set1_epi64x((int64_t)na_text), zero = _mm256_setzero_si256();
+  __m256i word[6];
+  for (int k = 0; k < 6; k++) word[k] = _mm256_set1_epi64x((int64_t)load8(words[k]));
+  int misses = 0;
+#endif
+  while (r < n) {
+    size_t m = n - r;
+#if defined(RF_AVX2)
+    if (m >= 4) {
+      Four f;
+      const uint32_t *i0 = ix + r * stride, *i1 = i0 + stride, *i2 = i1 + stride, *i3 = i2 + stride;
+      if (four(buf, i0, stride, cr, &f)) {
+        const __m256i w = head(four64(buf + (uint32_t)(i0[-1] + 1), buf + (uint32_t)(i1[-1] + 1),
+                                      buf + (uint32_t)(i2[-1] + 1), buf + (uint32_t)(i3[-1] + 1)), f.len);
+        __m256i yes = _mm256_or_si256(_mm256_cmpeq_epi64(w, word[0]), _mm256_or_si256(_mm256_cmpeq_epi64(w, word[1]), _mm256_cmpeq_epi64(w, word[2])));
+        __m256i no = _mm256_or_si256(_mm256_cmpeq_epi64(w, word[3]), _mm256_or_si256(_mm256_cmpeq_epi64(w, word[4]), _mm256_cmpeq_epi64(w, word[5])));
+        __m256i missing = _mm256_cmpeq_epi64(w, na4);
+        if (d.empty_na) missing = _mm256_or_si256(missing, _mm256_cmpeq_epi64(f.len, zero));
+        const __m256i value = no_values ? zero : _mm256_or_si256(yes, no);
+        if (_mm256_testc_si256(_mm256_or_si256(missing, value), _mm256_set1_epi8(-1))) {
+          __m256i v = _mm256_blendv_epi8(_mm256_srli_epi64(yes, 63), _mm256_set1_epi32(NA.i), missing);
+          v = _mm256_permutevar8x32_epi32(v, _mm256_setr_epi32(0, 2, 4, 6, 0, 0, 0, 0));
+          _mm_storeu_si128((__m128i*)(out + r), _mm256_castsi256_si128(v));
+          misses = 0;
+          r += 4;
+          continue;
+        }
+      }
+      m = ++misses < 4 ? 4 : m < 256 ? m : 256;
+    }
+#endif
+    for (; m; m--, r++) {
+      const uint32_t* i = ix + r * stride;
+      const char* s = buf + (uint32_t)(i[-1] + 1);
+      const char* e = buf + i[0];
+      if (cr) e -= same(e[-1], '\r');
+      const uint32_t len = (uint32_t)(e - s);
+      if (len < 8) {   // no branch on the value, which is often random
+        const uint64_t w = load8(s) & (((uint64_t)1 << (8 * len)) - 1);
+        const int yes = (w == load8(words[0])) | (w == load8(words[1])) | (w == load8(words[2]));
+        const int no = (w == load8(words[3])) | (w == load8(words[4])) | (w == load8(words[5]));
+        const int missing = (w == na_text) | ((len == 0) & d.empty_na);
+        if (missing | ((yes | no) & !no_values)) { out[r] = missing ? NA.i : yes; continue; }
+      }
+      if (slow_bool(s, e, d, no_values, out + r)) return r;
+    }
+  }
+  return n;
 }
 
 // ---- doubles ----

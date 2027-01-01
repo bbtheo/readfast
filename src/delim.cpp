@@ -724,18 +724,12 @@ size_t Engine::typed(Type t, const Fields& f, size_t j, size_t from, bool lz, vo
       return end;
     }
     case T_BOOL:
-      for (; r < n; r++, ix += stride) {
-        FIELD(ix)
-        int32_t* o = (int32_t*)dest + r;
-        if (parse_bool(s, e, o)) continue;
-        if (missing(s, e, d)) *o = NA.i;
-        else if (!parse_bool(s, e, o)) return r;
-      }
-      return n;
+      return from + K->bools(f.buf, ix, stride, n - from, cr, d, false, (int32_t*)dest + from);
     case T_DATE:
     case T_DTTM:
       return from + K->times(f.buf, ix, stride, n - from, cr, d, t == T_DTTM, (double*)dest + from);
     default:   // T_NA
+      if (d.empty_na) return from + K->bools(f.buf, ix, stride, n - from, cr, d, true, (int32_t*)dest + from);
       for (; r < n; r++, ix += stride) {
         FIELD(ix)
         const bool blank = s == e && !d.empty_na;
