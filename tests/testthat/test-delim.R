@@ -400,3 +400,19 @@ test_that("bigint = \"character\" also works in a column with decimals, in any o
   y <- paste0("{\"x\":", replace(rep("0.5", n), 271000, "1.2.3"), "}\n", collapse = "")
   expect_error(rf(y, bigint = "character"), "record 271000")
 })
+
+test_that("a single column of datetimes or times stays one column", {
+  everywhere({
+    expect_identical(rf("created at\n2024-01-31 12:30:00\n2024-02-01 08:00:00\n"),
+                     data.frame("created at" = as.POSIXct(c("2024-01-31 12:30:00", "2024-02-01 08:00:00"), "UTC"), check.names = FALSE))
+    for (x in list(c("12:30:00", "08:15:59"), c("12:30", "08:15"), c("8:15", "12:30")))
+      expect_identical(rf(paste0(x, "\n", collapse = "")), data.frame(V1 = x))
+    expect_identical(rf("start time\n12:30\n08:15\n"), data.frame("start time" = c("12:30", "08:15"), check.names = FALSE))
+    expect_length(rf("date time value\n2024-01-31 12:30:00 5\n2024-01-31 12:31:00 6\n"), 3L)
+    expect_length(rf("root:x:0\nbin:x:1\n"), 3L)
+    expect_length(rf("1:2\n3:4\n"), 2L)
+    expect_length(rf("21:15\n18:75\n"), 2L)
+    expect_named(rf("name,08:00,09:00\nAnn,busy,free\nBob,free,busy\n"), c("name", "08:00", "09:00"))
+    expect_identical(rf(c(rep("12:30:00\n", 30), "NA\n"))$V1, c(rep("12:30:00", 30), NA))
+  })
+})

@@ -95,6 +95,26 @@ static void common_width(const Rows& rows, size_t* width, double* share) {
   *share = rows.size() > from ? (double)best / (double)(rows.size() - from) : 0;
 }
 
+// A time of day, H:MM, HH:MM or with :SS. These are kept as text.
+static bool is_clock(const char* s, const char* e) {
+  const ptrdiff_t n = e - s;
+  if (n < 4 || n > 8 || n == 6) return false;
+  for (ptrdiff_t left = n; left; left--, s++)   // a colon in front of every last three characters
+    if (left % 3 == 0 ? *s != ':' || s[1] > '5' : (unsigned char)(*s - '0') > 9) return false;
+  s = e - n;
+  return n % 3 == 1 || (s[0] - '0') * 10 + s[1] - '0' < 24;
+}
+// Whether every row but the first is one datetime or time of day, or missing, so that the spaces
+// and colons in it are not delimiters.
+static bool one_time(const Rows& rows, const Dialect& d) {
+  double x;
+  for (size_t i = rows.size() > 1; i < rows.size(); i++) {
+    const char *s = rows[i][0].first, *e = rows[i].back().second;
+    if (!parse_dttm(s, e, &x) && !is_clock(s, e) && !d.na.has(s, (size_t)(e - s))) return false;
+  }
+  return rows.size() > 0;
+}
+
 // The first end of a line in [p, e) that is not inside quotes, or e. The delimiter may not be known yet.
 static const char* line_end(const char* p, const char* e, const Dialect& d, bool quotes, bool cr = true) {
   auto edge = [&](char c) { return c == d.delim || (c && strchr("\r\n ,\t;|:", c)); };
@@ -307,7 +327,7 @@ void Engine::detect_first(Worker& worker, uint32_t file) {
       }
       // The header must split as well, though it may lack a name for row names.
       if (r[0].size() == 1 || r[0].size() + 1 < w) sh *= 0.5;
-      if ((c == ' ' || c == ':') && (sh < 0.95 || top > 0.8)) continue;
+      if ((c == ' ' || c == ':') && (sh < 0.95 || top > 0.8 || one_time(r, t))) continue;
       if (sh > top + 0.02 || (sh > top - 0.02 && w > tw && !(c == ' ' || c == ':'))) {
         top = std::max(sh, top);
         tw = w;
@@ -349,7 +369,10 @@ void Engine::detect_first(Worker& worker, uint32_t file) {
     std::vector<Type> top;
     for (const Text& f : rows[0]) {
       top.push_back(classify(f.first, f.second, d));
-      all_text &= top.back() == T_STR || top.back() == T_NA;
+      // A time of day is no name if there is one below it as well.
+      const size_t j = top.size() - 1;
+      const bool time = is_clock(f.first, f.second) && (rows.size() < 2 || (j < rows[1].size() && is_clock(rows[1][j].first, rows[1][j].second)));
+      all_text &= (top.back() == T_STR && !time) || top.back() == T_NA;
     }
     for (size_t j = 0; j < h && !all_text && !clash; j++) {
       if (top[j] != T_STR) continue;
