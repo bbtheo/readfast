@@ -84,7 +84,7 @@ struct Making {
   const SEXP *to, *list;   // strings in row order, and in the order they are made
   R_xlen_t* k;             // position in list
   int ncol;
-  Consumer* watch;         // if not null, asked now and then whether to stop
+  Watch* watch;         // if not null, asked now and then whether to stop
 };
 
 static bool regroup(LazyCol* L, SEXP to, uint64_t total) {
@@ -226,20 +226,14 @@ static void without_gc(void (*f)(void*), void* data) {   // no R error may leave
 }
 
 // ---- reading ----
-struct RConsumer : Consumer {
-  Engine* e = nullptr;
-  std::vector<SEXP> vec;                              // dictionary columns
-  std::vector<std::vector<std::vector<SEXP>>> code;   // [worker][column][code]
-  cetype_t enc = CE_UTF8;
-  ChunkOut* now = nullptr;
-
+struct RWatch : Watch {
   // R_CheckUserInterrupt() ends in an interrupt, or in an error at a time limit. The caller of
   // read_fast() should get the same once everything is cleaned up.
   bool stop = false;
   char why[256] = "";        // message of the error
   static SEXP check(void*) { R_CheckUserInterrupt(); return R_NilValue; }
   static SEXP caught(SEXP cond, void* data) {
-    RConsumer& c = *(RConsumer*)data;
+    RWatch& c = *(RWatch*)data;
     c.stop = true;
     if (Rf_inherits(cond, "error") && TYPEOF(cond) == VECSXP && XLENGTH(cond) && Rf_isString(VECTOR_ELT(cond, 0)) && XLENGTH(VECTOR_ELT(cond, 0)))
       snprintf(c.why, sizeof c.why, "%s", Rf_translateChar(STRING_ELT(VECTOR_ELT(cond, 0), 0)));
@@ -254,53 +248,16 @@ struct RConsumer : Consumer {
   }
   // A collection looks for interrupts as well, so one may come before R_tryCatch() is ready.
   bool interrupted() override { return stop = !R_ToplevelExec(ask, this) || stop; }
-
-  static void intern(void* data) {
-    RConsumer& c = *(RConsumer*)data;
-    ChunkOut& o = *c.now;
-    for (size_t j = 0; j < c.vec.size(); j++) {
-      SEXP v = c.vec[j];
-      if (!v) continue;
-      StrOut& s = o.str[j];
-      const R_xlen_t row0 = (R_xlen_t)o.row0;
-      SEXP* map = c.code[(size_t)o.worker][j].data();
-      const size_t k = c.code[(size_t)o.worker][j].size() - s.ulen.size();
-      const char* p = s.ubytes.data();
-      for (size_t u = 0; u < s.ulen.size(); u++) {
-        SEXP x = Rf_mkCharLenCE(p, (int)s.ulen[u], c.enc);
-        SET_STRING_ELT(v, row0 + s.ufirst[u], x);   // protects it
-        map[k + u] = x;
-        p += s.ulen[u];
-      }
-      const uint32_t* code = s.codes.data();
-      for (uint32_t r = 0; r < o.nrow; r++)
-        SET_STRING_ELT(v, row0 + r, code[r] == NA_CODE ? NA_STRING : map[code[r]]);
-    }
-  }
-  bool consume(ChunkOut& o) override {
-    for (size_t j = 0; j < vec.size(); j++) {   // allocate here: no C++ exceptions inside intern()
-      if (!vec[j]) continue;
-      if (code.size() <= (size_t)o.worker) code.resize((size_t)o.worker + 1);
-      if (code[(size_t)o.worker].size() < vec.size()) code[(size_t)o.worker].resize(vec.size());
-      auto& m = code[(size_t)o.worker][j];
-      if (o.str[j].reset) m.clear();
-      m.resize(m.size() + o.str[j].ulen.size());
-    }
-    now = &o;
-    if (R_ToplevelExec(intern, this)) return true;
-    stop = R_ToplevelExec(intern, this);   // works now: it was an interrupt during a collection, not a lack of memory
-    return false;
-  }
 };
 
 struct State {
   Engine e;
-  RConsumer c;
+  RWatch c;
   SEXP file, opts, out;
   bool schema;
   std::vector<std::string> select, tnames, warn;
   std::vector<int> ttypes;
-  bool failed;
+  bool failed, large;   // large: worth a garbage collection first
 };
 
 static char message[2048];
@@ -318,13 +275,6 @@ static std::string utf8(const std::string& x, bool latin1) {
     else { y += (char)(0xE0 | c >> 12); y += (char)(0x80 | (c >> 6 & 63)); y += (char)(0x80 | (c & 63)); }
   }
   return y;
-}
-static void parse_pass(void* data) {   // no R error may leave this function
-  State& s = *(State*)data;
-  try { s.e.parse(&s.c); return; }
-  catch (const Error& e) { snprintf(message, sizeof message, "%s", e.msg.c_str()); }
-  catch (const std::exception& e) { snprintf(message, sizeof message, "%s", e.what()); }
-  s.failed = true;
 }
 // Runs C++ code that may throw and turns that into an R error once nothing is left to destroy.
 #define GUARD(code)                                                                             \
@@ -431,33 +381,80 @@ static void pick_string_modes(State& s) {
     if (!c.active || c.type != T_STR) continue;
     const size_t n = c.sample.size(), distinct = distinct_in(c.sample, slots);
     bool many = n >= 30 && distinct * 2 > n;
-    if (many && s.e.nrow >= 8 * distinct) {   // the sample may just be small
+    if (n >= 30 && distinct * 8 > n && s.e.nrow >= 8 * distinct) {   // a small sample, or short runs of equal values
       const double d = distinct_values(c.sample);
       many = d > 30000 || d * 8 > (double)s.e.nrow;
     }
     c.strmode = many ? S_BLOCK : S_DICT;
     c.keep_lazy = many && s.e.opt.lazy && s.e.nrow >= 10000;
   }
-  s.c.vec.assign(s.e.cols.size(), nullptr);
-  s.c.code.clear();
 }
 
 static const char* const TYPE_NAME[] = {"logical", "logical", "integer", "integer64", "double", "Date", "POSIXct", "character", "skip"};
 
-// Columns get their final size, so that threads can write straight into R's memory.
-static void allocate(void* data) {
-  State& s = *(State*)data;
+// Columns get their final size, so that threads can write straight into R's memory. R fills
+// vectors of strings with "", so those are made last, while other threads parse.
+static void allocate(State& s, bool strings) {
   for (size_t j = 0; j < s.e.cols.size(); j++) {
     Col& c = s.e.cols[j];
-    if (!c.active || c.dest || s.c.vec[j] || (c.type == T_STR && c.strmode == S_BLOCK)) continue;
+    if (!c.active || c.dest || (c.type == T_STR && !(strings && c.strmode == S_DICT))) continue;
     SEXPTYPE t = c.type == T_STR ? STRSXP : c.type <= T_BOOL ? LGLSXP : c.type == T_INT ? INTSXP : REALSXP;
     SEXP v = Rf_allocVector(t, (R_xlen_t)s.e.nrow);
     SET_VECTOR_ELT(s.out, (R_xlen_t)j, v);
-    if (t == STRSXP) s.c.vec[j] = v;
-    else c.dest = t == LGLSXP ? (void*)LOGICAL(v) : t == INTSXP ? (void*)INTEGER(v) : (void*)REAL(v);
+    c.dest = t == STRSXP ? (void*)STRING_PTR_RO(v) : t == LGLSXP ? (void*)LOGICAL(v) : t == INTSXP ? (void*)INTEGER(v) : (void*)REAL(v);
   }
 }
-static void allocate_quietly(void* data) { R_ToplevelExec(allocate, data); }
+static void allocate_numbers(void* data) { R_ToplevelExec([](void* d) { allocate(*(State*)d, false); }, data); }
+static void allocate_strings(void* data) { R_ToplevelExec([](void* d) { allocate(*(State*)d, true); }, data); }
+static void allocate_rest(void* data) {
+  State& s = *(State*)data;
+  bool any = false;
+  for (Col& c : s.e.cols) any |= c.active && c.type == T_STR && c.strmode == S_DICT;
+  if (!any) return;
+  if (s.large) {
+    without_gc(allocate_strings, data);
+    // The collection that R put off comes with the next object, and has to walk every element of
+    // these vectors. So let it happen now, while the other threads work.
+    Rf_allocVector(RAWSXP, 1);
+  }
+  allocate(s, true);   // whatever is still missing, or everything
+}
+
+static void parse_pass(void* data) {   // no R error may leave this function
+  State& s = *(State*)data;
+  try {
+    s.e.parse([&] {
+      if (R_ToplevelExec(allocate_rest, data)) return;
+      s.c.stop = R_ToplevelExec(allocate_rest, data);   // works now: it was an interrupt during a collection, not a lack of memory
+      throw Error{"R could not allocate memory for the strings."};
+    });
+    return;
+  }
+  catch (const Error& e) { snprintf(message, sizeof message, "%s", e.msg.c_str()); }
+  catch (const std::exception& e) { snprintf(message, sizeof message, "%s", e.what()); }
+  s.failed = true;
+}
+
+// Columns with few distinct strings: R makes those, the threads write the rows.
+static void fill_dictionary_columns(State& s, cetype_t enc) {
+  bool any = false;
+  for (size_t j = 0; j < s.e.cols.size(); j++) {
+    Col& c = s.e.cols[j];
+    if (!c.active || !c.dict) continue;
+    const DictCol& D = *c.dict;
+    SEXP v = VECTOR_ELT(s.out, (R_xlen_t)j);
+    GUARD(c.strings.assign(D.size() + 1, NA_STRING));
+    for (size_t k = 0; k < D.size(); k++) {
+      uint32_t n;
+      const char* p = D.text(k, &n);
+      SEXP x = Rf_mkCharLenCE(p, (int)n, enc);
+      SET_STRING_ELT(v, (R_xlen_t)D.row(k), x);   // protects it
+      c.strings[k + 1] = x;
+    }
+    any = true;
+  }
+  if (any) GUARD(s.e.expand());
+}
 
 // All strings of the columns that are not left for later. They and their columns end up in a
 // new list: an object from before the last collection must not point to them, or the
@@ -546,9 +543,8 @@ static SEXP read_body(void* data) {
   e.d.empty_na = Rf_asLogical(get(o, "empty_na")) == TRUE;
   e.opt.threads = Rf_asInteger(get(o, "threads"));
   e.opt.chunk = (size_t)Rf_asInteger(get(o, "chunk"));
-  s.c.e = &e;
   e.watch = &s.c;
-  s.c.enc = e.opt.latin1 ? CE_LATIN1 : CE_UTF8;
+  const cetype_t enc = e.opt.latin1 ? CE_LATIN1 : CE_UTF8;
   SEXP na = get(o, "na"), sel = get(o, "select"), ty = get(o, "types"), tn = get(o, "type_names");
   GUARD({
     e.opt.comment = str0(get(o, "comment"));
@@ -575,7 +571,7 @@ static SEXP read_body(void* data) {
     SET_VECTOR_ELT(out, 1, tp);
     for (R_xlen_t j = 0; j < n; j++) {
       const Col& c = e.cols[(size_t)j];
-      SET_STRING_ELT(nm, j, Rf_mkCharLenCE(c.name.data(), (int)c.name.size(), s.c.enc));
+      SET_STRING_ELT(nm, j, Rf_mkCharLenCE(c.name.data(), (int)c.name.size(), enc));
       SET_STRING_ELT(tp, j, Rf_mkChar(c.type == T_I64 && !e.int64(c) ? "double" : TYPE_NAME[c.type]));
     }
     SET_VECTOR_ELT(out, 2, Rf_ScalarReal((double)e.nrow));
@@ -610,15 +606,17 @@ static SEXP read_body(void* data) {
       SET_VECTOR_ELT(cols, (R_xlen_t)j, R_NilValue);   // drops the vector of an earlier pass
     }
     s.out = cols;
-    if (bytes > ((uint64_t)32 << 20)) {
+    s.large = bytes > ((uint64_t)32 << 20);
+    if (s.large) {
       R_gc();
-      without_gc(allocate_quietly, &s);
+      without_gc(allocate_numbers, &s);
     }
-    allocate(&s);   // whatever is still missing, or everything
+    allocate(s, false);
     parse_pass(&s);
     if (s.failed && s.c.stop) { UNPROTECT(3); return stopped(s); }
     if (s.failed) Rf_error("%s", message);
     REPROTECT(old = R_NilValue, io);
+    fill_dictionary_columns(s, enc);
     bool again = false;
     GUARD({
       for (size_t j = 0; j < e.cols.size(); j++) {
@@ -672,7 +670,7 @@ static SEXP read_body(void* data) {
     if (c.type == T_SKIP) continue;
     SEXP v = VECTOR_ELT(cols, (R_xlen_t)j);
     SET_VECTOR_ELT(out, (R_xlen_t)k, v);
-    SET_STRING_ELT(names, (R_xlen_t)k++, Rf_mkCharLenCE(c.name.data(), (int)c.name.size(), s.c.enc));
+    SET_STRING_ELT(names, (R_xlen_t)k++, Rf_mkCharLenCE(c.name.data(), (int)c.name.size(), enc));
     if (c.type == T_DATE) Rf_setAttrib(v, R_ClassSymbol, Rf_mkString("Date"));
     if (c.type == T_I64 && e.int64(c)) Rf_setAttrib(v, R_ClassSymbol, Rf_mkString("integer64"));
     if (c.type == T_DTTM) {

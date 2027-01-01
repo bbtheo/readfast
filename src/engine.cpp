@@ -6,6 +6,9 @@
 #include <cstdlib>
 #include <new>
 #include <thread>
+#ifdef __x86_64__
+#include <emmintrin.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -148,6 +151,20 @@ static inline uint64_t hash_fast(const char* p, size_t n) {
 }
 uint64_t hash_bytes(const char* p, size_t n) { return hash_fast(p, n); }
 
+// The first len <= 16 bytes of p, which must have 16 readable ones, and zeros.
+static const struct Masks {
+  uint64_t m[17][2];
+  Masks() {
+    char on[32];
+    memset(on, 0xff, 16);
+    memset(on + 16, 0, 16);
+    for (int n = 0; n <= 16; n++) memcpy(m[n], on + 16 - n, 16);
+  }
+} MASKS;
+static inline uint64_t hash_short(uint64_t a, uint64_t b, uint32_t len) {
+  return mix(a ^ 0xa0761d6478bd642fULL, b ^ len ^ 0xe7037ed1a0b428dbULL);
+}
+
 void LazyCol::drop_blocks() {
   for (char* m : mem) free(m);
   live_bytes -= bytes;
@@ -248,23 +265,115 @@ char* StrCol::arena(size_t n) {
   return arena_ + aused_;
 }
 
-void StrCol::begin(StrOut* out, LazyCol* lazy, std::mutex* mu, uint64_t row0, uint32_t nrow) {
-  out_ = out; lazy_ = lazy; mu_ = mu; row0_ = row0; nrow_ = nrow;
+static inline uint64_t slot_hash(uint64_t a, uint64_t b, uint32_t len) { return len <= 16 ? hash_short(a, b, len) : a; }
+
+template <class Slot, class H> static void grow_table(std::vector<Slot>& tab, H hash) {
+  std::vector<Slot> t(tab.size() * 4, Slot());
+  size_t mask = t.size() - 1;
+  for (const Slot& s : tab) if (s.code) {
+    size_t i = (size_t)hash(s) & mask;
+    while (t[i].code) i = (i + 1) & mask;
+    t[i] = s;
+  }
+  tab.swap(t);
+}
+
+// ---- dictionary columns ----
+size_t DictCol::limit = 60000;
+Codes::Codes(uint64_t n, int width) : width(width) {
+  p = (char*)malloc((size_t)n * (size_t)width + 1);
+  if (!p) throw std::bad_alloc();
+}
+
+void DictCol::merge(const Entry* e, size_t n, const char* from, uint64_t row0, std::vector<uint32_t>& codes) {
+  std::lock_guard<std::mutex> g(mu_);
+  if (tab_.empty()) tab_.assign(64, Slot());
+  for (const Entry* end = e + n; e < end; e++) {
+    const size_t mask = tab_.size() - 1;
+    if (e + 8 < end) __builtin_prefetch(&tab_[(size_t)e[8].h & mask]);
+    const char* p = from + e->off;
+    size_t i = (size_t)e->h & mask;
+    uint32_t code = 0;
+    for (; tab_[i].code; i = (i + 1) & mask) {
+      uint32_t len;
+      if (tab_[i].h != e->h) continue;
+      const char* q = text(tab_[i].code - 1, &len);
+      if (len == e->len && (!len || memcmp(q, p, len) == 0)) { code = tab_[i].code; break; }
+    }
+    if (!code) {
+      pool_.insert(pool_.end(), p, p + e->len);
+      end_.push_back(pool_.size());
+      row_.push_back(row0 + e->row);
+      code = (uint32_t)end_.size();
+      tab_[i] = Slot{e->h, code};
+      if (end_.size() * 2 > tab_.size()) grow_table(tab_, [](const Slot& s) { return s.h; });
+    }
+    codes.push_back(code);
+  }
+  if (end_.size() > limit) full_ = true;
+}
+
+template <class T> static void narrow(const uint32_t* from, char* to, size_t n) {
+  for (size_t i = 0; i < n; i++) { const T x = (T)from[i]; memcpy(to + i * sizeof(T), &x, sizeof(T)); }
+}
+
+void DictCol::store(const uint32_t* codes, uint64_t row0, uint32_t nrow) {
+  uint32_t any = 0;
+  for (uint32_t r = 0; r < nrow; r++) any |= codes[r];
+  int w = any < 256 ? 1 : any < 65536 ? 2 : 4;
+  char* to;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    w = width_ = std::max(w, width_);
+    if (!part_[w / 2]) part_[w / 2].reset(new Codes(n_, w));
+    to = part_[w / 2]->p + row0 * (uint64_t)w;
+    pieces.push_back(Piece{row0, nrow, w});
+  }
+  if (w == 1) narrow<uint8_t>(codes, to, nrow);
+  else if (w == 2) narrow<uint16_t>(codes, to, nrow);
+  else memcpy(to, codes, (size_t)nrow * 4);
+}
+
+std::unique_ptr<Codes> DictCol::finish() {
+  const int w = width_;
+  if (!part_[w / 2]) part_[w / 2].reset(new Codes(n_, w));
+  char* to = part_[w / 2]->p;
+  for (const Piece& b : pieces) {
+    if (b.width == w) continue;
+    const Codes& from = *part_[b.width / 2];
+    for (uint64_t i = b.row0; i < b.row0 + b.nrow; i++) {
+      const uint32_t x = from.at(i);
+      memcpy(to + i * (uint64_t)w, &x, (size_t)w);
+    }
+  }
+  return std::move(part_[w / 2]);
+}
+
+void DictCol::write(const Piece& b, StrCol& to) const {
+  const Codes& from = *part_[b.width / 2];
+  for (uint64_t i = b.row0; i < b.row0 + b.nrow; i++) {
+    const uint32_t x = from.at(i);
+    uint32_t len;
+    if (!x) { to.add_na(); continue; }
+    const char* p = text(x - 1, &len);
+    to.add(p, len);
+  }
+}
+
+void StrCol::begin(DictCol* dict, LazyCol* lazy, std::mutex* mu, uint64_t row0, uint32_t nrow) {
+  shared_ = dict; lazy_ = lazy; mu_ = mu; row0_ = row0; nrow_ = nrow;
   r_ = 0;
   pos_ = 0;
+  if (mode == S_DICT && dict->full()) mode = S_BLOCK;
   if (mode == S_DICT) {
-    out->reset = fresh_ || dict_.size() > 32768;
-    if (out->reset) {
-      tab_.assign(nrow < 128 ? 64 : 1024, Slot{0, NA_CODE});   // few rows: many columns
-      dict_.clear();
+    if (tab_.empty() || shared_code_.size() > 65536) {
+      tab_.assign(nrow < 128 ? 64 : 256, Slot());
+      shared_code_.assign(1, 0);   // missing values
       pool_.clear();
-      pool_.reserve(nrow < 128 ? 64 : 4096);   // never null, even for ""
-      fresh_ = false;
     }
-    out->codes.resize(nrow);
-    out->ulen.clear();
-    out->ufirst.clear();
-    out->ubytes.clear();
+    fresh_.clear();
+    text_.clear();
+    if (codes_.size() < nrow) codes_.resize(nrow);
   } else {
     blanks_ = 0;
     ends_ = (uint32_t*)arena((size_t)nrow * 4 + 1024);
@@ -283,17 +392,6 @@ void StrCol::grow_bytes(size_t need) {
   room_ = acap_;
 }
 
-void StrCol::grow_dict() {
-  std::vector<Slot> t(tab_.size() * (tab_.size() < 1024 ? 2 : 4), Slot{0, NA_CODE});
-  size_t mask = t.size() - 1;
-  for (const Slot& s : tab_) if (s.code != NA_CODE) {
-    size_t i = (size_t)s.h & mask;
-    while (t[i].code != NA_CODE) i = (i + 1) & mask;
-    t[i] = s;
-  }
-  tab_.swap(t);
-}
-
 inline void StrCol::add(const char* p, uint32_t len) {
   if (mode != S_DICT) {
     if (__builtin_expect(pos_ + len + 32 > room_, 0)) grow_bytes(pos_ + len + 32);
@@ -305,30 +403,37 @@ inline void StrCol::add(const char* p, uint32_t len) {
     ends_[r_++] = (uint32_t)pos_;
     return;
   }
-  const uint32_t h = (uint32_t)hash_fast(p, len);
+  // No branch depends on the length, which is hard to predict, unless it is above 16.
+  const bool brief = len <= 16;
+  uint64_t a, b = 0;
+  if (__builtin_expect(brief, 1)) {
+    a = load8(p) & MASKS.m[len][0];
+    b = load8(p + 8) & MASKS.m[len][1];
+  } else {
+    a = hash_fast(p, len);
+  }
+  const uint64_t h = slot_hash(a, b, len);
   size_t mask = tab_.size() - 1, i = (size_t)h & mask;
   for (;; i = (i + 1) & mask) {
     const Slot& s = tab_[i];
-    if (s.code == NA_CODE) break;
-    if (s.h == h && dict_[s.code].len == len &&
-        memcmp(pool_.data() + dict_[s.code].off, p, len) == 0) {
-      out_->codes[r_++] = s.code;
+    if (!s.code) break;
+    if (brief ? ((s.a ^ a) | (s.b ^ b) | (s.len ^ len)) == 0
+              : s.a == a && s.len == len && memcmp(pool_.data() + s.b, p, len) == 0) {
+      codes_[r_++] = s.code;
       return;
     }
   }
-  uint32_t code = (uint32_t)dict_.size();
-  tab_[i] = Slot{h, code};
-  dict_.push_back(Entry{(uint32_t)pool_.size(), len});
-  pool_.insert(pool_.end(), p, p + len);
-  out_->ulen.push_back(len);
-  out_->ufirst.push_back(r_);
-  out_->ubytes.insert(out_->ubytes.end(), p, p + len);
-  out_->codes[r_++] = code;
-  if (dict_.size() * 2 > tab_.size()) grow_dict();
+  if (!brief) { b = pool_.size(); pool_.insert(pool_.end(), p, p + len); }
+  fresh_.push_back(Entry{h, (uint32_t)text_.size(), len, r_});
+  text_.insert(text_.end(), p, p + len);
+  const uint32_t code = (uint32_t)(shared_code_.size() + fresh_.size() - 1);
+  tab_[i] = Slot{a, b, len, code};
+  codes_[r_++] = code;
+  if ((size_t)code * 2 > tab_.size()) grow_table(tab_, [](const Slot& s) { return slot_hash(s.a, s.b, s.len); });
 }
 
 inline void StrCol::add_na() {
-  if (mode == S_DICT) out_->codes[r_++] = NA_CODE;
+  if (mode == S_DICT) codes_[r_++] = 0;
   else ends_[r_++] = (uint32_t)pos_ | NA_BIT;
 }
 
@@ -355,7 +460,13 @@ void StrCol::push(const char* buf, const uint32_t* at, uint32_t n, bool backslas
 }
 
 void StrCol::end() {
-  if (mode != S_BLOCK || !nrow_) return;
+  if (!nrow_) return;
+  if (mode == S_DICT) {
+    if (!fresh_.empty()) shared_->merge(fresh_.data(), fresh_.size(), text_.data(), row0_, shared_code_);
+    for (uint32_t r = 0; r < nrow_; r++) codes_[r] = shared_code_[codes_[r]];
+    shared_->store(codes_.data(), row0_, nrow_);
+    return;
+  }
   aused_ = (size_t)(bytes_ - arena_) + ((pos_ + 3) & ~(size_t)3);
   if (aused_ > acap_) aused_ = acap_;
   Block b;
@@ -526,17 +637,16 @@ void Engine::number_rows() {
   if (nrow > INT32_MAX) throw Error{"There are more rows than a data frame can hold (2^31 - 1)."};
 }
 
-void Engine::parse(Consumer* cons) {
-  bool eager = false;
+void Engine::parse(const std::function<void()>& meanwhile) {
   if (!json()) odd_.assign(chunks.size() * ((cols.size() + 7) / 8), 0);
   const int T = nthreads(std::min<uint64_t>(todo(), chunks.size() * opt.chunk));   // less with n_max
   while ((int)workers_.size() < T) workers_.emplace_back(new Worker);
-  for (size_t j = 0; j < cols.size(); j++) {
-    Col& c = cols[j];
+  for (Col& c : cols) {
     if (!c.active) continue;
     c.cur = c.type;
     if (c.type != T_STR) continue;
-    if (c.strmode == S_BLOCK) c.lazy.reset(new LazyCol); else eager = true;
+    c.lazy.reset(new LazyCol);
+    if (c.strmode == S_DICT) c.dict.reset(new DictCol(nrow));
   }
   for (auto& w : workers_) {
     w->str.clear();
@@ -544,122 +654,40 @@ void Engine::parse(Consumer* cons) {
     for (size_t j = 0; j < cols.size(); j++) w->str[j].mode = cols[j].strmode;
     w->extra.clear();
   }
-
-  // Workers fill ChunkOuts, the main thread turns them into R strings. Each worker owns
-  // a few, so text waiting to be interned stays bounded.
-  const int DEPTH = 3;
-  std::vector<std::vector<ChunkOut*>> spare((size_t)T);
-  std::vector<std::unique_ptr<ChunkOut>> outs;
-  for (int t = 0; t < T; t++)
-    for (int k = 0; k < (eager && t ? DEPTH : 1); k++) {
-      outs.emplace_back(new ChunkOut);
-      outs.back()->worker = t;
-      if (eager) outs.back()->str.resize(cols.size());
-      spare[(size_t)t].push_back(outs.back().get());
-    }
-  std::mutex qm;
-  std::condition_variable ready, freed;
-  std::deque<ChunkOut*> queue;
   std::atomic<size_t> next{0};
-  int running = T - 1;
-
-  auto work = [&](int id, ChunkOut* o, size_t i) {
-    const Chunk& c = chunks[i];
-    if (!c.nrow) return;
-    o->row0 = c.row0;
-    o->nrow = c.nrow;
-    try {
-      named(c.file, [&] {
-        if (json()) read_json(*workers_[(size_t)id], c, o);
-        else read_delim(*workers_[(size_t)id], c, o);
-      });
-    } catch (const Error& e) { throw Error{e.msg, i + 1}; }
-  };
-  auto wake = [&] { std::lock_guard<std::mutex> g(qm); ready.notify_all(); freed.notify_all(); };
-
-  auto worker = [&](int id) {
-    struct Done {
-      std::mutex& m; std::condition_variable& cv; int& n;
-      ~Done() { std::lock_guard<std::mutex> g(m); n--; cv.notify_all(); }
-    } done{qm, ready, running};
+  run(T, [&](int id) {
+    if (!id) meanwhile();
     for (size_t i; !stop_ && (i = next++) < chunks.size();) {
-      if (!eager) { work(id, spare[(size_t)id][0], i); continue; }
-      ChunkOut* o;
-      std::unique_ptr<ChunkOut> last;   // once another thread failed: this chunk may hold an earlier error
-      {
-        std::unique_lock<std::mutex> l(qm);
-        freed.wait(l, [&] { return stop_ || !spare[(size_t)id].empty(); });
-        if (spare[(size_t)id].empty()) {
-          last.reset(new ChunkOut);
-          last->str.resize(cols.size());
-          o = last.get();
-        } else {
-          o = spare[(size_t)id].back();
-          spare[(size_t)id].pop_back();
-        }
-      }
-      o->nrow = 0;
-      work(id, o, i);
-      if (last) return;
-      std::lock_guard<std::mutex> l(qm);
-      if (o->nrow) { queue.push_back(o); ready.notify_one(); }
-      else spare[(size_t)id].push_back(o);
-    }
-  };
-
-  auto main = [&] {
-    auto drain = [&](bool wait) -> bool {   // handles one waiting chunk
-      ChunkOut* o;
-      {
-        std::unique_lock<std::mutex> l(qm);
-        if (wait) ready.wait_for(l, std::chrono::milliseconds(100),
-                                 [&] { return stop_ || !queue.empty() || !running; });
-        if (queue.empty()) return false;
-        o = queue.front();
-        queue.pop_front();
-      }
-      if (!cons->consume(*o)) fail("R could not allocate memory for the strings.");
-      std::lock_guard<std::mutex> l(qm);
-      spare[(size_t)o->worker].push_back(o);
-      freed.notify_all();
-      return true;
-    };
-    while (!stop_) {
+      const Chunk& c = chunks[i];
       poll();
-      if (eager && T > 1 && drain(false)) continue;
-      size_t i = next++;
-      if (i >= chunks.size()) break;
-      ChunkOut* o = spare[0][0];
-      o->nrow = 0;
-      work(0, o, i);
-      if (eager && o->nrow && !stop_ && !cons->consume(*o))
-        fail("R could not allocate memory for the strings.");
+      if (!c.nrow) continue;
+      try {
+        named(c.file, [&] {
+          if (json()) read_json(*workers_[(size_t)id], c);
+          else read_delim(*workers_[(size_t)id], c);
+        });
+      } catch (const Error& e) { throw Error{e.msg, i + 1}; }
     }
-    if (T > 1) while (!stop_) {
-      if (!drain(true)) {
-        std::lock_guard<std::mutex> l(qm);
-        if (!running && queue.empty()) break;
-      }
-      poll();
-    }
-  };
-
-  // run() counts on every thread starting; without all of them `running` would never hit 0.
-  std::vector<std::thread> pool;
-  auto guard = [&](const std::function<void()>& f) {
-    try { f(); }
-    catch (const Error& e) { fail(e.msg, e.at); }
-    catch (const std::bad_alloc&) { fail("Out of memory."); }
-    catch (const std::exception& e) { fail(e.what()); }
-    if (stop_) wake();
-  };
-  for (int i = 1; i < T; i++) {
-    try { pool.emplace_back([&, i] { guard([&] { worker(i); }); }); }
-    catch (...) { std::lock_guard<std::mutex> g(qm); running -= T - i; break; }
+  });
+  for (size_t j = 0; j < cols.size(); j++) {
+    Col& c = cols[j];
+    if (!c.active || !c.dict) continue;
+    if (c.lazy->blocks.empty()) { c.lazy.reset(); continue; }
+    // Too many distinct values after all: what was read before that became clear follows suit.
+    c.dict->seal();
+    each(0, c.dict->pieces.size(), std::min(nthreads(nrow * 8), (int)workers_.size()), [&](Worker& w, size_t i) {
+      const DictCol::Piece& b = c.dict->pieces[i];
+      StrCol& s = w.str[j];
+      s.mode = S_BLOCK;
+      s.begin(nullptr, c.lazy.get(), &mu_, b.row0, b.nrow);
+      c.dict->write(b, s);
+      s.end();
+    });
+    c.dict.reset();
+    c.dest = nullptr;
+    c.strmode = S_BLOCK;
+    c.keep_lazy = opt.lazy;
   }
-  guard(main);
-  for (auto& t : pool) t.join();
-  check();
   for (Col& c : cols)
     if (c.active && c.lazy) {
       c.lazy->n = nrow;
@@ -671,12 +699,12 @@ void Engine::parse(Consumer* cons) {
 }
 
 // Fills a chunk of column j from its values of the last pass.
-void Engine::convert(Worker& w, size_t j, const Chunk& c, ChunkOut* o) {
+void Engine::convert(Worker& w, size_t j, const Chunk& c) {
   Col& k = cols[j];
   const size_t n = c.nrow;
   if (k.type == T_STR) {   // nothing but missing values; the calling thread may be setting k.dest
     StrCol& s = w.str[j];
-    s.begin(o->str.empty() ? nullptr : &o->str[j], k.lazy.get(), &mu_, c.row0, c.nrow);
+    s.begin(k.dict.get(), k.lazy.get(), &mu_, c.row0, c.nrow);
     for (size_t r = 0; r < n; r++) s.add_na();
     s.end();
     return;
@@ -703,6 +731,40 @@ void Engine::convert(Worker& w, size_t j, const Chunk& c, ChunkOut* o) {
       d[r] = x == none ? NA.d : (double)x;
     }
   }
+}
+
+// Past the cache, if the processor can: what is there now need not be fetched, and the threads
+// are limited by the speed of the memory.
+template <class F> static void write_rows(uint64_t a, uint64_t b, const void** to, F f) {
+#ifdef __x86_64__
+  for (uint64_t r = a; r < b; r++) _mm_stream_si64((long long*)(to + r), (long long)f(r));
+  _mm_sfence();
+#else
+  for (uint64_t r = a; r < b; r++) to[r] = f(r);
+#endif
+}
+
+// The threads write to R vectors here, without R's write barrier. The caller has set one
+// element to each string through that barrier, and does nothing with R in the meantime.
+void Engine::expand() {
+  struct Task { Col* c; std::unique_ptr<Codes> codes; };
+  std::vector<Task> all;
+  for (Col& c : cols) if (c.active && c.dict) all.push_back(Task{&c, c.dict->finish()});
+  const uint64_t step = 65536, each = (nrow + step - 1) / step;
+  std::atomic<uint64_t> next{0};
+  run(nthreads(nrow * all.size() * 2), [&](int) {
+    for (uint64_t i; (i = next++) < each * all.size();) {
+      const Task& t = all[i / each];
+      const void* const* from = t.c->strings.data();
+      const void** to = (const void**)t.c->dest;
+      const uint64_t a = i % each * step, b = std::min(nrow, a + step);
+      const char* p = t.codes->p;
+      if (t.codes->width == 1) write_rows(a, b, to, [&](uint64_t r) { return from[(uint8_t)p[r]]; });
+      else if (t.codes->width == 2) write_rows(a, b, to, [&](uint64_t r) { return from[load2(p + 2 * r)]; });
+      else write_rows(a, b, to, [&](uint64_t r) { return from[load4(p + 4 * r)]; });
+    }
+  });
+  for (Task& t : all) t.c->dict.reset();
 }
 
 bool Engine::settle() {
