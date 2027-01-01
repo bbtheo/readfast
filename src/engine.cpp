@@ -343,8 +343,16 @@ void StrCol::add_unescaped(const char* p, uint32_t len, char quote) {
   add(tmp_.data(), K->unescape(tmp_.data(), p, len, quote));
 }
 
-void StrCol::push(const char* p, uint32_t len) { add(p, len); }
-void StrCol::push_na() { add_na(); }
+void StrCol::push(const char* buf, const uint32_t* at, uint32_t n, bool backslash) {
+  for (uint32_t i = 0; i < n; i++, at += 2) {
+    const char *s = buf + at[0] + 1, *e = buf + at[1];
+    if (at[1] <= 2) add_na();
+    else if (backslash && s[-1] == '"' && memchr(s, '\\', (size_t)(e - s))) {
+      if (tmp_.size() < (size_t)(e - s) + 32) tmp_.resize((size_t)(e - s) * 2 + 32);
+      add(tmp_.data(), (uint32_t)(unescape(s, e, tmp_.data()) - tmp_.data()));
+    } else add(s, (uint32_t)(e - s));
+  }
+}
 
 void StrCol::end() {
   if (mode != S_BLOCK || !nrow_) return;

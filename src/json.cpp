@@ -20,23 +20,20 @@ static inline const char* quote_or_escape(const char* p, const char* e) {
 }
 
 // p is just past the opening quote. Returns the closing quote, or e if there is none.
-static inline const char* string_end(const char* p, const char* e, bool* esc) {
-  *esc = false;
+static inline const char* string_end(const char* p, const char* e) {
   for (;;) {
     p = quote_or_escape(p, e);
     if (p >= e) return e;
     if (*p == '"') return p;
-    *esc = true;
     p += 2;
   }
 }
 
 // Past the end of the value at p, or nullptr if it is cut off at e.
 static const char* skip_value(const char* p, const char* e) {
-  bool esc;
   if (p >= e) return nullptr;
   if (*p == '"') {
-    p = string_end(p + 1, e, &esc);
+    p = string_end(p + 1, e);
     return p < e ? p + 1 : nullptr;
   }
   if (*p != '{' && *p != '[') {
@@ -46,7 +43,7 @@ static const char* skip_value(const char* p, const char* e) {
   size_t depth = 0;
   while (p < e) {
     char c = *p;
-    if (c == '"') { p = string_end(p + 1, e, &esc); if (p >= e) return nullptr; }
+    if (c == '"') { p = string_end(p + 1, e); if (p >= e) return nullptr; }
     else if (c == '{' || c == '[') depth++;
     else if ((c == '}' || c == ']') && --depth == 0) return p + 1;
     p++;
@@ -66,21 +63,27 @@ static int hex4(const char* p, const char* e) {
   return v;
 }
 
-static void unescape(const char* p, const char* e, std::string& out) {
-  out.clear();
+// Never longer than the text it came from.
+char* unescape(const char* p, const char* e, char* out) {
   while (p < e) {
-    if (*p != '\\' || p + 1 >= e) { out += *p++; continue; }
+    const uint64_t x = load8(p) ^ 0x5c5c5c5c5c5c5c5cULL, m = (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
+    size_t n = m ? (size_t)__builtin_ctzll(m) >> 3 : 8;   // characters in front of a backslash
+    n = std::min(n, (size_t)(e - p));
+    memcpy(out, p, 8);
+    p += n; out += n;
+    if (!m || p >= e) continue;
+    if (p + 1 >= e) { *out++ = *p++; continue; }
     char c = p[1];
     p += 2;
     switch (c) {
-      case 'n': out += '\n'; break;
-      case 't': out += '\t'; break;
-      case 'r': out += '\r'; break;
-      case 'b': out += '\b'; break;
-      case 'f': out += '\f'; break;
+      case 'n': *out++ = '\n'; break;
+      case 't': *out++ = '\t'; break;
+      case 'r': *out++ = '\r'; break;
+      case 'b': *out++ = '\b'; break;
+      case 'f': *out++ = '\f'; break;
       case 'u': {
         int u = hex4(p, e);
-        if (u < 0) { out += "\\u"; break; }
+        if (u < 0) { *out++ = '\\'; *out++ = 'u'; break; }
         p += 4;
         uint32_t x = (uint32_t)u;
         if (x >= 0xD800 && x < 0xDC00 && e - p >= 6 && p[0] == '\\' && p[1] == 'u') {
@@ -89,15 +92,16 @@ static void unescape(const char* p, const char* e, std::string& out) {
         }
         if (x >= 0xD800 && x < 0xE000) x = 0xFFFD;   // half of a pair
         if (x == 0) break;                           // R strings cannot hold NUL
-        if (x < 0x80) out += (char)x;
-        else if (x < 0x800) { out += (char)(0xC0 | x >> 6); out += (char)(0x80 | (x & 63)); }
-        else if (x < 0x10000) { out += (char)(0xE0 | x >> 12); out += (char)(0x80 | (x >> 6 & 63)); out += (char)(0x80 | (x & 63)); }
-        else { out += (char)(0xF0 | x >> 18); out += (char)(0x80 | (x >> 12 & 63)); out += (char)(0x80 | (x >> 6 & 63)); out += (char)(0x80 | (x & 63)); }
+        if (x < 0x80) *out++ = (char)x;
+        else if (x < 0x800) { *out++ = (char)(0xC0 | x >> 6); *out++ = (char)(0x80 | (x & 63)); }
+        else if (x < 0x10000) { *out++ = (char)(0xE0 | x >> 12); *out++ = (char)(0x80 | (x >> 6 & 63)); *out++ = (char)(0x80 | (x & 63)); }
+        else { *out++ = (char)(0xF0 | x >> 18); *out++ = (char)(0x80 | (x >> 12 & 63)); *out++ = (char)(0x80 | (x >> 6 & 63)); *out++ = (char)(0x80 | (x & 63)); }
         break;
       }
-      default: out += c;   // \" \\ \/
+      default: *out++ = c;   // \" \\ \/
     }
   }
+  return out;
 }
 
 bool Engine::detect_json(const char* p, size_t n, bool eof, File* f) {
@@ -136,17 +140,6 @@ bool Engine::detect_json(const char* p, size_t n, bool eof, File* f) {
 }
 
 // ---- finding the records ----
-static uint64_t escaped(uint64_t bs, uint64_t& carry) {   // bytes that follow an active backslash
-  if (!bs) { uint64_t r = carry; carry = 0; return r; }
-  const uint64_t even = 0x5555555555555555ULL;
-  bs &= ~carry;
-  uint64_t follows = bs << 1 | carry;
-  uint64_t odd = bs & ~even & ~follows;
-  unsigned long long seq;
-  carry = __builtin_add_overflow((unsigned long long)odd, (unsigned long long)bs, &seq);
-  return (even ^ (uint64_t)(seq << 1)) & follows;
-}
-
 namespace {
 const int LEVELS = 1024;
 struct Level { uint32_t n, first, last; };
@@ -167,7 +160,7 @@ static void scan(const char* p, size_t len, bool in_string, bool esc, Scan* o) {
     for (size_t i = 0; i < blocks; i++) {
       size_t at = b + 64 * i;
       uint64_t valid = len - at >= 64 ? ~(uint64_t)0 : ((uint64_t)1 << (len - at)) - 1;
-      uint64_t x = m[i][0] & ~escaped(m[i][1] & valid, carry) & valid;
+      uint64_t x = m[i][0] & ~escaped(m[i][1] & valid, &carry) & valid;
       x ^= x << 1; x ^= x << 2; x ^= x << 4; x ^= x << 8; x ^= x << 16; x ^= x << 32;
       x ^= in;
       in = (uint64_t)((int64_t)x >> 63);
@@ -294,17 +287,19 @@ void Engine::count_json() {
   number_rows();
 }
 
-// Loads a chunk so that every record starting in it is complete. Returns the first one.
-const char* Engine::load_records(Worker& w, const Chunk& c, size_t span) {
+// Loads a chunk so that every record starting in it is complete. Returns the first one, and
+// in *stop the end of the last one.
+const char* Engine::load_records(Worker& w, const Chunk& c, size_t span, const char** stop) {
   const Source& src = open(w, c.file);
   const File& f = files[c.file];
   size_t ce = (size_t)std::min<uint64_t>(span, src.size - c.off);
   w.buf.load(src, c.off, ce + 16384, f.start, '\n');
   for (;;) {
     const char *p = w.buf.p, *e = p + w.buf.avail;
-    bool ok = f.format == F_NDJSON ? memchr(p + ce - 1, '\n', (size_t)(e - p) - ce + 1) != nullptr
-                                     : skip_value(p + c.last, e) != nullptr;
-    if (ok || w.buf.eof) break;
+    const char* z = f.format == F_NDJSON ? (const char*)memchr(p + ce - 1, '\n', (size_t)(e - p) - ce + 1)
+                                         : skip_value(p + c.last, e);
+    if (stop) *stop = z ? z : e;
+    if (z || w.buf.eof) break;
     w.buf.more(src, w.buf.avail + 16384, '\n');
     if (w.buf.avail > 0x7fffff00u) throw Error{"A single JSON record is larger than 2 GB."};
   }
@@ -318,8 +313,9 @@ const char* Engine::load_records(Worker& w, const Chunk& c, size_t span) {
 int Engine::json_column(const std::string& raw) {
   auto it = keys_.find(raw);
   if (it != keys_.end()) return it->second;
-  std::string name;
-  unescape(raw.data(), raw.data() + raw.size(), name);
+  const std::string padded = raw + std::string(8, '\0');
+  std::string name(raw.size() + 8, '\0');
+  name.resize((size_t)(unescape(padded.data(), padded.data() + raw.size(), &name[0]) - name.data()));
   int j = -1;
   escapes_ |= name != raw;     // then a column may have several spellings
   for (size_t k = 0; escapes_ && k < cols.size() && j < 0; k++) if (cols[k].name == name) j = (int)k;
@@ -335,7 +331,7 @@ int Engine::json_column(const std::string& raw) {
 
 namespace {
 enum Kind : uint8_t { J_NULL, J_TRUE, J_FALSE, J_NUM, J_STRING, J_NESTED };
-struct Value { Kind kind; bool esc; const char *s, *e; };
+struct Value { Kind kind; const char *s, *e; };
 }
 
 static std::string excerpt(const char* p, const char* e) {
@@ -349,12 +345,11 @@ static std::string excerpt(const char* p, const char* e) {
 
 // Reads the value at p and returns the position after it.
 static inline const char* value(const char* p, const char* e, uint64_t row, Value* v) {
-  v->esc = false;
   char c = *p;
   if (c == '"') {
     v->kind = J_STRING;
     v->s = p + 1;
-    v->e = string_end(p + 1, e, &v->esc);
+    v->e = string_end(p + 1, e);
     if (v->e >= e) bad_json(row, p, e);
     return v->e + 1;
   }
@@ -378,14 +373,15 @@ static inline const char* value(const char* p, const char* e, uint64_t row, Valu
   bad_json(row, p, e);
 }
 
-static Type kind_type(const Value& v, uint64_t row, const char* e, bool big_char) {
+// T_SKIP: not a number, but it started like one.
+static Type kind_type(const Value& v, bool big_char) {
   Num n;
   double x;
   switch (v.kind) {
     case J_NULL: return T_NA;
     case J_TRUE: case J_FALSE: return T_BOOL;
     case J_NUM:
-      if (!parse_num(v.s, v.e, '.', &n)) bad_json(row, v.s, e);
+      if (!parse_num(v.s, v.e, '.', &n)) return T_SKIP;
       return num_type(n, big_char);
     case J_STRING:
       if (parse_date(v.s, v.e, &x)) return T_DATE;
@@ -402,9 +398,8 @@ template <class F> static const char* members(const char* p, const char* e, uint
   p = skip_ws(p + 1);
   if (*p == '}') return p + 1;
   for (;;) {
-    bool esc;
     if (*p != '"') bad_json(row, p, e);
-    const char *k = p + 1, *z = string_end(k, e, &esc);
+    const char *k = p + 1, *z = string_end(k, e);
     if (z >= e) bad_json(row, p, e);
     p = skip_ws(z + 1);
     if (*p != ':') bad_json(row, p, e);
@@ -444,7 +439,9 @@ void Engine::infer_json() {
       for (uint32_t r = 0; r < rows; r++) {
         p = members(next_record(p, lines), e, row0 + r, [&](const char* a, const char* z, const Value& v) {
           Col& q = cols[(size_t)json_column(std::string(a, z))];
-          q.widen(kind_type(v, row0 + r, e, d.big_char));
+          const Type t = kind_type(v, d.big_char);
+          if (t == T_SKIP) bad_json(row0 + r, v.s, e);
+          q.widen(t);
           if (v.kind != J_NULL && r < 400) q.saw(hash_bytes(v.s, (size_t)(v.e - v.s)), k);
         });
         if (lines) { end_of_line(p, e, row0 + r); p += *p == ','; }
@@ -482,146 +479,283 @@ bool Engine::merge_extra() {
 }
 
 // ---- reading ----
-static inline bool same(const char* p, const char* k, size_t n) {
-  if (n <= 8) return !((load8(p) ^ load8(k)) << (64 - 8 * n));
-  if (n <= 16) return load8(p) == load8(k) && load8(p + n - 8) == load8(k + n - 8);
-  return memcmp(p, k, n) == 0;
+// What a number may consist of. Whether it is one is seen when it is converted.
+static inline bool number_like(const char* p, const char* e) {
+  while (p < e && ((unsigned char)(*p - '0') < 10 || *p == '.' || (*p | 0x20) == 'e' || *p == '-' || *p == '+')) p++;
+  return p == e;
 }
 
+void Engine::index_keys(Worker& w) {
+  if (w.nkeys == keys_.size() && w.names.size() == cols.size() + 1) return;
+  size_t n = 16;
+  while (n < 2 * keys_.size()) n *= 2;
+  w.keys.assign(n, Worker::Key{0, nullptr, 0});
+  for (auto& k : keys_) {
+    const std::string padded = k.first + std::string(8, '\0');
+    const uint64_t h = hash_bytes(padded.data(), k.first.size());
+    size_t i = (size_t)h & (n - 1);
+    while (w.keys[i].raw) i = (i + 1) & (n - 1);
+    w.keys[i] = Worker::Key{h, &k.first, (uint32_t)k.second};
+  }
+  w.nkeys = keys_.size();
+  w.names.assign(1, Worker::Name());
+  w.names[0].follow = 1;
+  for (size_t j = 0; j < cols.size(); j++) {
+    const char* k = quoted_[j].data();
+    const uint32_t n = (uint32_t)quoted_[j].size() - 16, back = n > 8 ? n - 8 : 0;
+    const uint64_t mask = n < 8 ? ((uint64_t)1 << 8 * n) - 1 : ~(uint64_t)0;
+    w.names.push_back(Worker::Name{load8(k) & mask, load8(k + back) & mask, mask, n, back, k, (uint32_t)j + 2});
+  }
+}
+
+// The records are walked from one quote, comma or bracket to the next. That gives the place of
+// every value; the values themselves are then converted column by column, some rows at a time.
 void Engine::read_json(Worker& w, const Chunk& c, ChunkOut* o) {
-  const char* p = load_records(w, c, opt.chunk);
+  const char* stop;
+  const char* p = load_records(w, c, opt.chunk, &stop);
   const char* const buf = w.buf.p;
   const bool lines = files[c.file].format == F_NDJSON;
   const char* e = buf + w.buf.avail;
-  const size_t nc = cols.size();
-  struct Slot { Type type, cur; bool active, forced; char* dest; uint32_t seen; };
+  const size_t nc = cols.size(), len = (size_t)std::max<ptrdiff_t>(0, stop - p);
+  if (w.ntokens < len + 84) w.tokens.reset(new uint32_t[w.ntokens = len + 84]);   // one per byte at most
+  bool backslash = false;
+  const uint32_t* t = w.tokens.get();
+  uint32_t* z = K->tokens(p, len, (uint32_t)(p - buf), &backslash, w.tokens.get());
+  for (int k = 0; k < 4; k++) z[k] = (uint32_t)w.buf.avail;
+  index_keys(w);
+
+  // Row i of the current rows of a column is at at[2i] + 1 up to at[2i + 1]: {0, 1} if there is
+  // no value, {1, 2} for null. In front of a string is its quote.
+  const uint32_t rows = std::min<uint32_t>(c.nrow, (uint32_t)std::max<size_t>(16, std::min<size_t>(256, 8192 / (nc + 1)) & ~(size_t)3));
+  const size_t stride = 2 * rows + 16;   // not a power of two, which would leave most of the cache unused
+  if (w.at.size() < (nc + 1) * stride) w.at.resize((nc + 1) * stride);
+  struct Slot { Type type, cur; bool active, forced, number, any, odd; uint8_t fits; char* dest; uint32_t* at; };
   std::vector<Slot> slot(nc);
-  size_t nactive = 0;
+  size_t used = 1;   // the first is for columns nobody wants
   for (size_t j = 0; j < nc; j++) {
     Col& k = cols[j];
-    slot[j] = Slot{k.type, (Type)k.cur.load(), k.active, k.forced, nullptr, 0};
+    const bool number = k.type >= T_INT && k.type <= T_DBL, time = k.type == T_DATE || k.type == T_DTTM;
+    const int fits = !k.active || k.type == T_STR ? 255 : 1 << J_NULL | (number ? 1 << J_NUM : time ? 1 << J_STRING : k.type == T_BOOL ? 1 << J_TRUE | 1 << J_FALSE : 0) | (k.forced ? 1 << J_STRING : 0);
+    slot[j] = Slot{k.type, (Type)k.cur.load(), k.active, k.forced, k.active && number, false, false, (uint8_t)fits, nullptr, w.at.data()};
     if (!k.active) continue;
-    nactive++;
+    slot[j].at = w.at.data() + stride * used++;
     if (k.type == T_STR) w.str[j].begin(o->str.empty() ? nullptr : &o->str[j], k.lazy.get(), &mu_, c.row0, c.nrow);
     else slot[j].dest = (char*)k.dest + c.row0 * (k.type <= T_INT ? 4 : 8);
   }
-  std::string tmp;
-  tmp.reserve(256);
+  auto clear = [&](uint32_t* at) { for (uint32_t i = 0; i < 2 * rows; i += 2) { at[i] = 0; at[i + 1] = 1; } };
+  for (size_t j = 0; j < used; j++) clear(w.at.data() + stride * j);
+  Dialect dj = d;
+  dj.empty_na = true;
 
-  auto set_na = [&](size_t j, uint32_t r) {
-    const Slot& s = slot[j];
-    if (s.type == T_STR) w.str[j].push_na();
-    else if (s.type <= T_INT) ((int32_t*)s.dest)[r] = NA.i;
+  auto set_na = [&](const Slot& s, uint32_t r) {
+    if (s.type <= T_INT) ((int32_t*)s.dest)[r] = NA.i;
     else if (s.type == T_I64 && (opt.big == BIG_INT64 || s.forced)) { int64_t v = INT64_MIN; memcpy(s.dest + 8 * (size_t)r, &v, 8); }
     else ((double*)s.dest)[r] = NA.d;
   };
-  // Stores v as the column's type. False when it does not fit.
-  auto store = [&](size_t j, uint32_t r, const Value& v) -> bool {
+  // As many of the n values from row r on as fit the type.
+  auto convert = [&](size_t j, const uint32_t* at, uint32_t r, uint32_t n) -> uint32_t {
     const Slot& s = slot[j];
-    if (v.kind == J_NULL) { set_na(j, r); return true; }
-    if (s.type == T_STR) {
-      if (v.esc) { unescape(v.s, v.e, tmp); size_t n = tmp.size(); tmp.append(16, '\0'); w.str[j].push(tmp.data(), (uint32_t)n); }
-      else w.str[j].push(v.s, (uint32_t)(v.e - v.s));
-      return true;
-    }
-    const bool text = v.kind == J_STRING;
-    const uint32_t ix[2] = {(uint32_t)(v.s - buf) - 1, (uint32_t)(v.e - buf)};
+    const uint32_t* ix = at + 1;
     int32_t* di = (int32_t*)s.dest + r;
     double* dd = (double*)s.dest + r;
-    if (s.type == T_INT || s.type == T_DBL) {
-      if (v.kind != J_NUM && !(text && s.forced)) return false;
-      if (s.type == T_INT) return K->ints(buf, ix + 1, 1, 1, false, d, s.forced, di) == 1;
-      if (K->dbls(buf, ix + 1, 1, 1, false, d, s.forced, dd) != 1) return false;
-      if (big_whole) { big_whole = false; if (!s.forced) { if (d.big_char) return false; cols[j].inexact = true; } }
-      return true;
-    }
     switch (s.type) {
-      case T_BOOL:
-        if (v.kind == J_TRUE || v.kind == J_FALSE) { *di = v.kind == J_TRUE; return true; }
-        return text && s.forced && parse_bool(v.s, v.e, di);
-      case T_I64: {
-        int64_t x;
-        if ((v.kind != J_NUM && !(text && s.forced)) || !K->i64s(buf, ix + 1, 1, 1, false, d, s.forced, &x)) return false;
-        if (opt.big == BIG_INT64 || s.forced) { memcpy(dd, &x, 8); return true; }
-        if (x > (int64_t)MAX_EXACT || x < -(int64_t)MAX_EXACT) {
-          if (opt.big == BIG_CHAR) return false;
-          if (!cols[j].inexact) cols[j].inexact = true;
+      case T_INT: return (uint32_t)K->ints(buf, ix, 2, n, false, dj, s.forced, di);
+      case T_DBL:
+        n = (uint32_t)K->dbls(buf, ix, 2, n, false, dj, s.forced, dd);
+        if (!big_whole) return n;
+        big_whole = false;
+        if (s.forced) return n;
+        if (!d.big_char) { cols[j].inexact = true; return n; }
+        for (uint32_t i = 0; i < n; i++) {   // such numbers make the column text
+          if (!(dd[i] >= (double)MAX_EXACT || dd[i] <= -(double)MAX_EXACT)) continue;
+          Num x;
+          if (parse_num(buf + at[2 * i] + 1, buf + at[2 * i + 1], '.', &x) && num_type(x, true) == T_STR) return i;
         }
-        *dd = (double)x;
-        return true;
+        return n;
+      case T_DATE: case T_DTTM: return (uint32_t)K->times(buf, ix, 2, n, false, dj, s.type == T_DTTM, dd);
+      case T_I64: {
+        const bool raw = opt.big == BIG_INT64 || s.forced;
+        w.scratch.resize(std::max<size_t>(w.scratch.size(), n));
+        int64_t* x = raw ? (int64_t*)dd : (int64_t*)w.scratch.data();
+        n = (uint32_t)K->i64s(buf, ix, 2, n, false, dj, s.forced, x);
+        if (raw) return n;
+        for (uint32_t i = 0; i < n; i++) {
+          if (x[i] == INT64_MIN) { dd[i] = NA.d; continue; }
+          if (x[i] > (int64_t)MAX_EXACT || x[i] < -(int64_t)MAX_EXACT) {
+            if (opt.big == BIG_CHAR) return i;
+            if (!cols[j].inexact) cols[j].inexact = true;
+          }
+          dd[i] = (double)x[i];
+        }
+        return n;
       }
-      case T_DATE: return text && parse_date(v.s, v.e, dd);
-      case T_DTTM: return text && parse_dttm(v.s, v.e, dd);
-      default: return false;
+      case T_BOOL:
+        for (uint32_t i = 0; i < n; i++, at += 2) {
+          const char *a = buf + at[0] + 1, *b = buf + at[1];
+          if (at[1] <= 2) di[i] = NA.i;
+          else if (buf[at[0]] != '"') di[i] = *a == 't';
+          else if (!parse_bool(a, b, di + i)) return i;
+        }
+        return n;
+      default:   // T_NA
+        for (uint32_t i = 0; i < n; i++) di[i] = NA.i;
+        return n;
+    }
+  };
+  // The first m rows from row r0 of the chunk on.
+  auto flush = [&](uint32_t r0, uint32_t m) {
+    uint64_t bad_row = UINT64_MAX;
+    const char* bad = nullptr;
+    for (size_t j = 0; j < nc; j++) {
+      Slot& s = slot[j];
+      if (!s.active) continue;
+      if (s.type == T_STR) w.str[j].push(buf, s.at, m, backslash);
+      else if (!s.any) for (uint32_t i = 0; i < m; i++) set_na(s, r0 + i);
+      else for (uint32_t i = 0; i < m; i++) {
+        const uint32_t* at = s.at + 2 * (size_t)i;
+        const bool wide = s.cur != s.type && !s.forced;   // already known to need another pass
+        if (wide && s.cur == T_STR) break;
+        if (!wide && !s.odd && (i += convert(j, at, r0 + i, m - i)) >= m) break;
+        at = s.at + 2 * (size_t)i;
+        Value v;
+        v.s = buf + at[0] + 1; v.e = buf + at[1];
+        const char x = *v.s;
+        v.kind = at[1] <= 2 ? J_NULL : v.s[-1] == '"' ? J_STRING : x == 't' ? J_TRUE : x == 'f' ? J_FALSE : x == '{' || x == '[' ? J_NESTED : J_NUM;
+        if (v.kind == J_NUM && !number_like(v.s, v.e)) { if (i < bad_row) { bad_row = i; bad = v.s; } break; }
+        const bool no_time = v.kind == J_STRING && v.s == v.e && s.type >= T_DATE;   // convert() would take "" as missing
+        if (!wide && s.odd && (s.fits >> v.kind & 1) && !no_time && convert(j, at, r0 + i, 1)) continue;
+        const uint64_t all = c.row0 + r0 + i;
+        if (s.forced) {
+          Col& q = cols[j];
+          set_na(s, r0 + i);
+          q.nbad++;
+          uint64_t was = q.bad_row;
+          while (all < was && !q.bad_row.compare_exchange_weak(was, all)) {}
+          continue;
+        }
+        const Type k = kind_type(v, d.big_char);
+        if (k == T_SKIP) { if (i < bad_row) { bad_row = i; bad = v.s; } break; }
+        const Type u = join(s.cur, k);
+        s.cur = u == s.type && !wide ? T_STR : u;
+      }
+      if (s.any) clear(s.at);
+      s.any = s.odd = false;
+    }
+    if (bad) bad_json(c.row0 + r0 + bad_row - files[c.file].row0, bad, e);
+  };
+
+  // Walks over one record and notes where its values are. False if something is wrong, at *bad.
+  Worker::Name* const names = w.names.data();
+  auto walk = [&](const char*& p, const uint32_t*& tok, uint32_t i, uint64_t all, const char** bad) -> bool {
+    const uint32_t* t = tok;
+    const char* q = skip_ws(p + 1);
+    if (*q == '}') { p = q + 1; tok = t + 1; return true; }
+    for (Worker::Name* name = names;;) {
+      if (*q != '"') { *bad = q; return false; }
+      const char *k = q + 1, *key_end = k;
+      size_t j = name->follow;   // 1 + the column; later 0 if there is none
+      const Worker::Name* x = names + (j <= nc ? j : 0);
+      if (__builtin_expect(j > nc || (((load8(k) ^ x->first) | (load8(k + x->back) ^ x->last)) & x->mask) || (x->n > 16 && memcmp(k + 8, x->text + 8, x->n - 16)), 0)) {
+        const size_t n = (size_t)(buf + *t - k), most = w.keys.size() - 1;
+        const uint64_t h = hash_bytes(k, n);
+        j = 0;
+        for (size_t y = (size_t)h & most; w.keys[y].raw; y = (y + 1) & most)
+          if (w.keys[y].h == h && w.keys[y].raw->size() == n && !memcmp(w.keys[y].raw->data(), k, n)) { j = w.keys[y].col + 1; break; }
+        if (j) name->follow = (uint32_t)j;
+        key_end = k + n;
+        q = key_end + 1;
+      } else q = k + x->n;
+      t++;
+      if (*q != ':') { q = skip_ws(q); if (*q != ':') { *bad = q; return false; } }
+      q++;
+      if ((unsigned char)*q <= ' ') q = skip_ws(q);
+
+      // The value goes from s to z; next is what should follow it.
+      const char *s = q, *z, *next;
+      const char c = *q;
+      Kind kind;
+      Slot* const y = j ? &slot[j - 1] : nullptr;
+      bool odd;
+      if (c == '"') {
+        kind = J_STRING;
+        s++;
+        z = buf + t[0];
+        next = buf + t[1];
+        t++;
+        odd = s == z;
+        if (z + 1 != next && skip_ws(z + 1) != next) { *bad = z + 1; return false; }
+      } else if (c == '-' || (unsigned char)(c - '0') < 10) {
+        kind = J_NUM;
+        z = next = buf + t[0];
+        while (ws(z[-1])) z--;
+        odd = (unsigned char)(z[-1] - '0') > 9;
+        if ((!y || !y->number) && !number_like(s, z)) { *bad = s; return false; }
+      } else {
+        odd = false;
+        if (c == '{' || c == '[') {
+          kind = J_NESTED;
+          for (size_t depth = 0;; t++) {
+            const char b = buf[*t];
+            if (b == '{' || b == '[') depth++;
+            else if ((b == '}' || b == ']') && --depth == 0) break;
+            else if (b == '\\' || *t >= w.buf.avail) { *bad = s; return false; }
+          }
+          z = buf + *t++ + 1;
+        }
+        else if (load4(q) == load4("null")) { kind = J_NULL; z = q + 4; }
+        else if (load4(q) == load4("true")) { kind = J_TRUE; z = q + 4; }
+        else if (load4(q) == load4("fals") && q[4] == 'e') { kind = J_FALSE; z = q + 5; }
+        else { *bad = q; return false; }
+        next = buf + t[0];
+        if (z != next && skip_ws(z) != next) { *bad = z; return false; }
+      }
+
+      if (y) {
+        name = names + j;
+        uint32_t* at = y->at + 2 * (size_t)i;
+        if (at[1] == 1) {   // of repeated keys the first counts
+          at[0] = kind == J_NULL ? 1 : (uint32_t)(s - buf) - 1;
+          at[1] = kind == J_NULL ? 2 : (uint32_t)(z - buf);
+          y->any = true;
+          y->odd |= odd | !(y->fits >> kind & 1);
+        }
+      } else if (extend) {
+        const Type u = kind_type(Value{kind, s, z}, d.big_char);
+        if (u == T_SKIP) { *bad = s; return false; }
+        auto old = w.extra.emplace(std::string(k, key_end), Worker::Extra{u, all});
+        if (!old.second) { old.first->second.type = join(old.first->second.type, u); old.first->second.row = std::min(all, old.first->second.row); }
+      }
+      q = next + 1;
+      t++;
+      if (*next == ',') { if (*q != '"') q = skip_ws(q); continue; }
+      if (*next != '}') { *bad = next; return false; }
+      p = q;
+      tok = t;
+      return true;
     }
   };
 
-  for (uint32_t r = 0; r < c.nrow; r++) {
-    const uint64_t all = c.row0 + r, row = all - files[c.file].row0;   // row in the result, in the file
-    p = next_record(p, lines);
-    if (*p != '{') bad_json(row, p, e);
-    p = skip_ws(p + 1);
-    size_t got = 0, expect = 0;
-    if (*p == '}') p++;
-    else for (;;) {
-      if (*p != '"') bad_json(row, p, e);
-      const char* k = p + 1;
-      size_t j = nc;
-      for (size_t t = expect; t < std::min(nc, expect + 3); t++) {   // keys usually come in order
-        size_t n = quoted_[t].size() - 16;
-        if (same(k, quoted_[t].data(), n)) { j = t; p = k + n; break; }
+  for (uint32_t r0 = 0; r0 < c.nrow; r0 += rows) {
+    const uint32_t m = std::min(rows, c.nrow - r0);
+    const char* bad = nullptr;   // where a record goes wrong
+    uint32_t i = 0;
+    for (; i < m; i++) {
+      p = next_record(p, lines);
+      if (*p != '{') { bad = p; break; }
+      while (buf + *t < p) t++;
+      if (buf + *t != p) { bad = p; break; }
+      t++;
+      if (!walk(p, t, i, c.row0 + r0 + i, &bad)) break;
+      if (lines) {
+        if (*p == ',') p++;
+        while (ws(*p) && *p != '\n') p++;
+        if (*p != '\n') { bad = p; break; }
       }
-      if (j == nc) {
-        bool esc;
-        const char* z = string_end(k, e, &esc);
-        if (z >= e) bad_json(row, k, e);
-        p = z + 1;
-        auto it = keys_.find(std::string(k, z));
-        if (it != keys_.end()) j = (size_t)it->second;
-        else if (extend) {
-          const char* q = skip_ws(p);
-          if (*q != ':') bad_json(row, q, e);
-          Value v;
-          value(skip_ws(q + 1), e, row, &v);
-          Type t = kind_type(v, row, e, d.big_char);
-          auto x = w.extra.emplace(std::string(k, z), Worker::Extra{t, all});
-          if (!x.second) { x.first->second.type = join(x.first->second.type, t); x.first->second.row = std::min(all, x.first->second.row); }
-        }
-      }
-      p = skip_ws(p);
-      if (*p != ':') bad_json(row, p, e);
-      Value v;
-      p = value(skip_ws(p + 1), e, row, &v);
-      if (j < nc) {
-        expect = j + 1;
-        Slot& s = slot[j];
-        if (s.active && s.seen != r + 1) {   // of repeated keys the first counts
-          s.seen = r + 1;
-          got++;
-          if (s.cur != s.type && !s.forced) {   // already known to need another pass
-            if (s.cur != T_STR) s.cur = join(s.cur, kind_type(v, row, e, d.big_char));
-          } else if (!store(j, r, v)) {
-            Col& q = cols[j];
-            if (s.forced) {
-              set_na(j, r);
-              q.nbad++;
-              uint64_t was = q.bad_row;
-              while (all < was && !q.bad_row.compare_exchange_weak(was, all)) {}
-            } else {
-              Type t = join(s.type, kind_type(v, row, e, d.big_char));
-              s.cur = t == s.type ? T_STR : t;
-            }
-          }
-        }
-      }
-      p = skip_ws(p);
-      if (*p == ',') { p = skip_ws(p + 1); continue; }
-      if (*p == '}') { p++; break; }
-      bad_json(row, p, e);
     }
-    if (lines) { end_of_line(p, e, row); p += *p == ','; }
-    if (got < nactive)
-      for (size_t j = 0; j < nc; j++) if (slot[j].active && slot[j].seen != r + 1) set_na(j, r);
+    // The index of a very long record can be four times its size. flush() needs memory as well.
+    if (len > (4 << 20) && r0 + m >= c.nrow) { w.tokens.reset(); w.ntokens = 0; }
+    flush(r0, i);
+    if (bad) bad_json(c.row0 + r0 + i - files[c.file].row0, bad, e);
   }
   for (size_t j = 0; j < nc; j++) {
     if (!slot[j].active) continue;

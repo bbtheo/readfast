@@ -77,7 +77,6 @@ struct Block {
   uint32_t start(uint32_t r) const { return r ? ends[r - 1] & ~NA_BIT : 0; }
 };
 
-// Column whose R strings are only created when something looks at them.
 // The strings of a column, regrouped by their place in R's string table. See "making many
 // strings" in rinit.cpp. Each entry is the row (4 bytes), the length (4 bytes) and the text.
 struct LazyCol;
@@ -94,6 +93,7 @@ struct Grouped {
   uint64_t end_[GROUPS] = {};
 };
 
+// Column whose R strings are only created when something looks at them.
 struct LazyCol {
   std::vector<Block> blocks;   // sorted by row0 once the read has finished
   std::vector<char*> mem;
@@ -136,8 +136,8 @@ class StrCol {
   void add(const char* p, uint32_t len);
   void add_na();
   void add_unescaped(const char* p, uint32_t len, char quote);  // collapses doubled quotes
-  void push(const char* p, uint32_t len);   // add() and add_na() for other files
-  void push_na();
+  // JSON values from add_na() to unescaped text; see Batch in json.cpp.
+  void push(const char* buf, const uint32_t* at, uint32_t n, bool backslash);
   void end();
  private:
   struct Slot { uint32_t h, code; };
@@ -256,6 +256,20 @@ struct Worker {
   std::vector<double> scratch;
   struct Extra { Type type; uint64_t row; };
   std::unordered_map<std::string, Extra> extra;   // JSON keys the sample did not show
+  // JSON, see read_json():
+  std::unique_ptr<uint32_t[]> tokens;   // not a vector, which would write to all of it
+  size_t ntokens = 0;
+  std::vector<uint32_t> at;             // places of the values of some rows, by column
+  struct Key { uint64_t h; const std::string* raw; uint32_t col; };
+  std::vector<Key> keys;                // the columns of the keys, by hash
+  size_t nkeys = 0;
+  struct Name {                         // what is needed to recognize the key of a column
+    uint64_t first, last, mask;   // the first and last 8 characters, up to the closing quote
+    uint32_t n, back;             // length, where the last 8 start
+    const char* text;
+    uint32_t follow;              // the column that came after it the last time
+  };
+  std::vector<Name> names;        // the first stands for the start of a record
 };
 
 // A chunk split into fields.
@@ -346,7 +360,8 @@ class Engine {
   void count_json();
   void infer_json();
   void read_json(Worker& w, const Chunk& c, ChunkOut* o);
-  const char* load_records(Worker& w, const Chunk& c, size_t span);
+  const char* load_records(Worker& w, const Chunk& c, size_t span, const char** stop = nullptr);
+  void index_keys(Worker& w);
   bool merge_extra();
   std::unordered_map<std::string, int> keys_;   // raw key to column
   bool escapes_ = false;                        // some keys are written with escapes
@@ -354,6 +369,7 @@ class Engine {
 };
 
 uint64_t hash_bytes(const char* p, size_t n);
+char* unescape(const char* p, const char* e, char* out);   // JSON; out needs room for e - p + 8
 std::string format(const char* fmt, ...);
 
 }  // namespace rf

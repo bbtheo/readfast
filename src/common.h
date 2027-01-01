@@ -151,6 +151,10 @@ struct Kernels {
                   const Dialect& d, bool no_values, int32_t* out);
   // For each 64-byte block: quotes, backslashes, [ or {, ] or }.
   void (*marks)(const char* p, size_t blocks, uint64_t (*out)[4]);
+  // Positions, relative to base, of the closing quotes of JSON strings and of commas, brackets
+  // and (wrongly) backslashes outside them in p[0, len), which starts outside a string. Returns
+  // the end of `out`, which needs room for 16 more.
+  uint32_t* (*tokens)(const char* p, size_t len, uint32_t base, bool* backslash, uint32_t* out);
 };
 extern const Kernels* K;      // best set for this CPU
 extern const Kernels kernels_base;
@@ -158,6 +162,17 @@ extern const Kernels kernels_base;
 #define RF_HAVE_AVX2 1
 extern const Kernels kernels_avx2;
 #endif
+
+// JSON: the characters behind a backslash that counts, given the backslashes among 64 bytes.
+static inline uint64_t escaped(uint64_t bs, uint64_t* carry) {
+  if (!bs) { uint64_t r = *carry; *carry = 0; return r; }
+  const uint64_t even = 0x5555555555555555ULL;
+  bs &= ~*carry;
+  uint64_t follows = bs << 1 | *carry;
+  unsigned long long seq;
+  *carry = __builtin_add_overflow((unsigned long long)(bs & ~even & ~follows), (unsigned long long)bs, &seq);
+  return (even ^ (uint64_t)(seq << 1)) & follows;
+}
 
 // ---- scalar parsing (parse.cpp) ----
 struct Num {

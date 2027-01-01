@@ -99,7 +99,24 @@ test_that("NUL bytes in JSON are an error when reading", {
   expect_error(read_fast(x), "NUL byte")
 })
 
+test_that("n_max gives the first records", {
+  x <- sprintf("{\"i\":%d,\"s\":\"v%d\"}", 1:5000, 1:5000 %% 7)
+  want <- data.frame(i = 1:5000, s = paste0("v", 1:5000 %% 7))
+  arr <- paste0("[", paste(x, collapse = ",\n"), "]")
+  everywhere(for (n in c(0L, 1L, 40L, 4999L, 6000L)) for (txt in list(paste0(x, "\n"), arr)) {
+    d <- rf(txt, n_max = n)
+    if (n) expect_identical(d, want[seq_len(min(n, 5000L)), ]) else expect_identical(nrow(d), 0L)
+  })
+})
+
 test_that("lines of blanks are found beyond the first 512 bytes", {
   x <- paste0(strrep('{"a": 1, "b": "xyz"}\n', 200), "   \n", strrep('{"a": 2, "b": "xyz"}\n', 200))
   expect_equal(read_fast(charToRaw(x))$a, rep(1:2, each = 200))
+})
+
+test_that("only white space may follow a number, also outside the sample", {
+  x <- sprintf('{"i":%d,"p":"padding"}', 1:60000)
+  read <- function(bad) { x[30000] <- sprintf('{"i":5%s,"p":"padding"}', bad); read_fast(charToRaw(paste0(x, "\n", collapse = "")))$i[30000] }
+  for (ok in c("", " ", "\t", "\r")) expect_identical(read(ok), 5L)
+  for (bad in c("\001", "\v", " \f")) expect_error(read(bad), "record 30000")
 })

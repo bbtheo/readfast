@@ -17,6 +17,6 @@
 #endif
 namespace rf {
 const Kernels kernels_avx2 = {"avx2", avx2::count, avx2::index, avx2::index_odd, avx2::tally, avx2::unescape,
-                              avx2::ints, avx2::dbls, avx2::i64s, avx2::times, avx2::bools, avx2::marks};
+                              avx2::ints, avx2::dbls, avx2::i64s, avx2::times, avx2::bools, avx2::marks, avx2::tokens};
 }
 #endif
