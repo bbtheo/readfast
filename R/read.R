@@ -10,7 +10,9 @@
 #' UTC (`2024-01-31 12:30:00`, also with `T`, fractions, `Z` or an offset) or
 #' character. Types are guessed from a sample spread over the whole file, and every
 #' value is checked while reading. If a later value does not fit, only that column
-#' is read again with a wider type, so a guess never costs you data.
+#' is read again with a wider type, so a guess never costs you data. With `n_max`,
+#' rows far behind the last one you asked for are not looked at, so a column can get a
+#' narrower type than in the whole file.
 #'
 #' Numbers with leading zeros, such as `00712`, are kept as text because they are
 #' nearly always identifiers.
@@ -25,15 +27,16 @@
 #' can only be done by one thread. For columns where most values differ this takes
 #' far longer than reading the file. With `lazy = TRUE` such columns keep the text
 #' in compact form and create the R strings when something first uses them. They
-#' behave like any other character vector. With `lazy = FALSE` all strings are
-#' created up front.
+#' behave like any other character vector, and taking 10,000 rows or more from one gives
+#' another of the same kind, unless you do so many times. With `lazy = FALSE` all strings
+#' are created up front.
 #'
 #' @section JSON:
 #' Every object becomes a row and every key a column. Accepted are one object per
 #' line, an array of objects, and objects written one after another. Keys that a
 #' record lacks are missing. Nested arrays and objects are kept as JSON text. The
-#' arguments `na`, `delim`, `quote`, `dec`, `header`, `skip`, `comment`, `fill` and
-#' `trim` have no effect on JSON.
+#' arguments `na`, `delim`, `quote`, `dec`, `header`, `fill` and `trim` have no effect
+#' on JSON, while `skip` and `comment` drop lines at the top as in any other file.
 #'
 #' @section Several files:
 #' `file` can be a vector of paths and URLs. Their rows come one after another in a
@@ -48,7 +51,10 @@
 #' @param file Paths or URLs (`http`, `https`, `ftp` or `file`) of one or more
 #'   files, a raw vector with the contents, or a connection. Files compressed with gzip, bzip2,
 #'   xz or zstd (where R supports it), and zip files holding a single file, are
-#'   decompressed to a temporary file first.
+#'   decompressed to a temporary file first. R stops at damage inside a bzip2 file without
+#'   telling, so the rows behind it can be missing. With `n_max`, `read_fast()` decompresses
+#'   only as much as it needs of a single file of delimited text or lines, unless it is a zip
+#'   file or `fill` is `TRUE`.
 #' @param format One of `"auto"`, `"delim"`, `"json"`, `"ndjson"` or `"lines"`.
 #' @param delim Field delimiter, a single character. `NULL` detects it.
 #' @param header Whether the first row has column names. `NA` detects it.
@@ -68,7 +74,8 @@
 #' @param comment Lines at the top that start with this string are skipped.
 #' @param n_max Maximum number of rows.
 #' @param fill If `TRUE`, rows with too few fields are padded with missing
-#'   values. If `FALSE` they are an error.
+#'   values, and the widest row decides how many columns there are. If `FALSE`, rows
+#'   of different lengths are an error.
 #' @param trim Remove spaces around unquoted fields?
 #' @param lazy Delay creating R strings for columns with mostly distinct values?
 #' @param bigint What to do with whole numbers that do not fit an R integer:
