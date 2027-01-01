@@ -10,7 +10,10 @@ read_fast_schema(file, ...)
 \item{file}{Paths or URLs (\code{http}, \code{https}, \code{ftp} or \code{file}) of one or more
 files, a raw vector with the contents, or a connection. Files compressed with gzip, bzip2,
 xz or zstd (where R supports it), and zip files holding a single file, are
-decompressed to a temporary file first.}
+decompressed to a temporary file first. R stops at damage inside a bzip2 file without
+telling, so the rows behind it can be missing. With \code{n_max}, \code{read_fast()} decompresses
+only as much as it needs of a single file of delimited text or lines, unless it is a zip
+file or \code{fill} is \code{TRUE}.}
 
 \item{...}{Other arguments of \code{\link[=read_fast]{read_fast()}}, such as \code{skip} or \code{quote}.}
 }

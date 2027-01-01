@@ -150,7 +150,8 @@ R stores each distinct string as its own object, and only one thread can create 
 column where nearly every value differs, that step takes many times longer than reading the
 file. So by default `read_fast()` leaves such columns as compact text and creates the R
 strings when something first uses them. If you only filter on other columns, or take
-`head()`, you never pay for the strings you did not touch.
+`head()`, you never pay for the strings you did not touch. Taking 10,000 rows or more from such
+a column gives another one with its own copy of the text, unless you do so many times.
 
 This means part of the cost can come later. On the mixed file, reading takes 0.19 s with 6
 threads and the first use of every value another 1.7 s.
@@ -169,16 +170,21 @@ together, so R collects garbage once instead of once per column. On `strings.csv
 4. Several files in one call share the same threads. A thread takes a small file whole, and
    large files are read in pieces as usual, so a mix of sizes keeps all threads busy.
 5. Every value is checked against its column type. If one does not fit, only that column is
-   read again.
-6. R keeps all distinct strings in one hash table. From a million strings on, threads first
+   read again, and only the pieces whose values cannot be converted.
+6. In columns with few distinct strings, threads write small codes. The main thread makes
+   each string once, and the threads then fill in the column.
+7. A large read makes R collect garbage, which only its main thread can do. That happens
+   while the other threads count and parse.
+8. R keeps all distinct strings in one hash table. From a million strings on, threads first
    sort the text by its place in that table, so that R fills it from front to back instead of
    jumping around in memory. This costs 8 bytes per string.
 
-With AVX2, numbers, dates and datetimes are parsed four rows at a time. Values that do not fit
-the common layouts go through slower code that gives the same result.
+With AVX2, numbers, dates, datetimes and logicals are parsed four rows at a time. That includes
+missing values, numbers in quotes or padded with blanks, and dates and datetimes in quotes.
+Values that do not fit the common layouts go through slower code that gives the same result.
 
 The file is read through small buffers and is never held in memory, so peak memory is about
-the size of the result. AVX2 is used when the processor has it, SSE2 or NEON otherwise.
+the size of the result. AVX2 and FMA are used when the processor has them, SSE2 or NEON otherwise.
 
 Decimal numbers are rounded correctly, like `as.numeric()` should. On a million random
 doubles with 15 digits, fread was off by the last bit in 254 of them and readfast in none.
@@ -187,9 +193,14 @@ doubles with 15 digits, fread was off by the last bit in 254 of them and readfas
 
 - Files must be UTF-8 or latin1. UTF-16 is not supported.
 - Files read in one call must have the same columns, though not in the same order.
-- Compressed files are decompressed to a temporary file by R, on one thread.
+- Compressed files are decompressed to a temporary file first. readfast does this itself for
+  gzip, on one thread per file. R does it for the other formats, one file at a time. With
+  `n_max`, only the part that is needed is decompressed if there is a single file of delimited
+  text or lines, it is not a zip file and `fill` is `FALSE`.
 - URLs are downloaded in full before reading starts.
 - Nested JSON values are kept as JSON text.
+- A quote inside quoted text must be doubled, as `write.csv()` does. `write.table()` writes
+  `\"` unless you set `qmethod = "double"`.
 - Datetimes are read as UTC. Numbers with leading zeros stay text.
 - Unix times are read as numbers. `.POSIXct(x, "UTC")` turns seconds into datetimes. Divide
   milliseconds by 1000 first.

@@ -43,7 +43,10 @@ read_fast_lines(file, ...)
 \item{file}{Paths or URLs (\code{http}, \code{https}, \code{ftp} or \code{file}) of one or more
 files, a raw vector with the contents, or a connection. Files compressed with gzip, bzip2,
 xz or zstd (where R supports it), and zip files holding a single file, are
-decompressed to a temporary file first.}
+decompressed to a temporary file first. R stops at damage inside a bzip2 file without
+telling, so the rows behind it can be missing. With \code{n_max}, \code{read_fast()} decompresses
+only as much as it needs of a single file of delimited text or lines, unless it is a zip
+file or \code{fill} is \code{TRUE}.}
 
 \item{format}{One of \code{"auto"}, \code{"delim"}, \code{"json"}, \code{"ndjson"} or \code{"lines"}.}
 
@@ -75,7 +78,8 @@ not a comma.}
 \item{n_max}{Maximum number of rows.}
 
 \item{fill}{If \code{TRUE}, rows with too few fields are padded with missing
-values. If \code{FALSE} they are an error.}
+values, and the widest row decides how many columns there are. If \code{FALSE}, rows
+of different lengths are an error.}
 
 \item{trim}{Remove spaces around unquoted fields?}
 
@@ -113,7 +117,9 @@ Columns become logical, integer, double, \code{Date} (\code{2024-01-31}), \code{
 UTC (\verb{2024-01-31 12:30:00}, also with \code{T}, fractions, \code{Z} or an offset) or
 character. Types are guessed from a sample spread over the whole file, and every
 value is checked while reading. If a later value does not fit, only that column
-is read again with a wider type, so a guess never costs you data.
+is read again with a wider type, so a guess never costs you data. With \code{n_max},
+rows far behind the last one you asked for are not looked at, so a column can get a
+narrower type than in the whole file.
 
 Numbers with leading zeros, such as \code{00712}, are kept as text because they are
 nearly always identifiers.
@@ -132,8 +138,9 @@ R stores every distinct string as a separate object, and creating those objects
 can only be done by one thread. For columns where most values differ this takes
 far longer than reading the file. With \code{lazy = TRUE} such columns keep the text
 in compact form and create the R strings when something first uses them. They
-behave like any other character vector. With \code{lazy = FALSE} all strings are
-created up front.
+behave like any other character vector, and taking 10,000 rows or more from one gives
+another of the same kind, unless you do so many times. With \code{lazy = FALSE} all strings
+are created up front.
 }
 
 \section{JSON}{
@@ -141,8 +148,8 @@ created up front.
 Every object becomes a row and every key a column. Accepted are one object per
 line, an array of objects, and objects written one after another. Keys that a
 record lacks are missing. Nested arrays and objects are kept as JSON text. The
-arguments \code{na}, \code{delim}, \code{quote}, \code{dec}, \code{header}, \code{skip}, \code{comment}, \code{fill} and
-\code{trim} have no effect on JSON.
+arguments \code{na}, \code{delim}, \code{quote}, \code{dec}, \code{header}, \code{fill} and \code{trim} have no effect
+on JSON, while \code{skip} and \code{comment} drop lines at the top as in any other file.
 }
 
 \section{Several files}{
