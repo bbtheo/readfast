@@ -670,8 +670,18 @@ size_t Engine::typed(Type t, const Fields& f, size_t j, size_t from, bool lz, vo
   switch (t) {
     case T_INT:
       return from + K->ints(f.buf, ix, stride, n - from, cr, d, lz, (int32_t*)dest + from);
-    case T_DBL:
-      return from + K->dbls(f.buf, ix, stride, n - from, cr, d, lz, (double*)dest + from);
+    case T_DBL: {
+      const size_t end = from + K->dbls(f.buf, ix, stride, n - from, cr, d, lz, (double*)dest + from);
+      if (big_whole) {
+        big_whole = false;
+        if (d.big_char && !lz) {   // such numbers make the column text
+          const double* v = (const double*)dest;
+          for (; r < end; r++, ix += stride)
+            if (v[r] >= (double)MAX_EXACT || v[r] <= -(double)MAX_EXACT) { FIELD(ix) if (classify(s, e, d) == T_STR) return r; }
+        } else if (col && !col->forced) col->inexact = true;
+      }
+      return end;
+    }
     case T_I64: {
       int64_t* v = (int64_t*)dest;   // written as integers, then turned into doubles in place
       const size_t end = from + K->i64s(f.buf, ix, stride, n - from, cr, d, lz, v + from);

@@ -541,7 +541,7 @@ static SEXP read_body(void* data) {
         if (c.nbad) s.warn.push_back(format("Column '%s': %llu value%s could not be read as %s and became NA (first in row %llu).",
             c.name.c_str(), (unsigned long long)c.nbad.load(), c.nbad == 1 ? "" : "s", TYPE_NAME[c.type], (unsigned long long)c.bad_row.load() + 1));
         if (c.inexact && c.cur == c.type) s.warn.push_back(format("Column '%s' has whole numbers above 2^53, which lose digits as double. "
-            "Use bigint = \"character\" or \"integer64\" to keep them.", c.name.c_str()));
+            "Use bigint = \"character\"%s to keep them.", c.name.c_str(), c.type == T_DBL ? "" : " or \"integer64\""));
       }
     });
     // Hand lazy columns over to R, and turn the others into R strings.

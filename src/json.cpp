@@ -490,8 +490,10 @@ void Engine::read_json(Worker& w, const Chunk& c, ChunkOut* o) {
     double* dd = (double*)s.dest + r;
     if (s.type == T_INT || s.type == T_DBL) {
       if (v.kind != J_NUM && !(text && s.forced)) return false;
-      return (s.type == T_INT ? K->ints(buf, ix + 1, 1, 1, false, d, s.forced, di)
-                              : K->dbls(buf, ix + 1, 1, 1, false, d, s.forced, dd)) == 1;
+      if (s.type == T_INT) return K->ints(buf, ix + 1, 1, 1, false, d, s.forced, di) == 1;
+      if (K->dbls(buf, ix + 1, 1, 1, false, d, s.forced, dd) != 1) return false;
+      if (big_whole) { big_whole = false; if (!s.forced) { if (d.big_char) return false; cols[j].inexact = true; } }
+      return true;
     }
     switch (s.type) {
       case T_BOOL:

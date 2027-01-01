@@ -377,3 +377,26 @@ test_that("a given decimal mark is not taken for the delimiter", {
     expect_identical(rf("1,5;2,5\n3,5;4,5\n", dec = ","), data.frame(V1 = c(1.5, 3.5), V2 = c(2.5, 4.5)))
   })
 })
+
+test_that("lost digits are told in all double columns", {
+  for (x in list(c("12345678901234567890", "5"), c("9007199254740993", "0.5"), c("0.5", "\"-12345678901234567890\"")))
+    everywhere(expect_warning(rf(paste(c("x", x, ""), collapse = "\n")), "lose digits"))
+  expect_warning(rf('{"x":12345678901234567890}'), "lose digits")
+  for (x in c("9007199254740992", "1e300", "12345678901234567890.5", "Inf"))
+    everywhere(expect_silent(rf(paste0("x\n0.5\n", x, "\n"))))
+  expect_silent(rf("x\n12345678901234567890\n", col_types = "double"))
+})
+
+test_that("bigint = \"character\" also works in a column with decimals, in any order", {
+  x <- c("1.5", "9007199254740993", "1e300", "-2")
+  for (v in list(x, rev(x))) {
+    expect_identical(rf(paste(c("x", v, ""), collapse = "\n"), bigint = "character")$x, v)
+    expect_identical(rf(paste(c("x", v[v != x[2]], ""), collapse = "\n"), bigint = "character")$x, as.numeric(v[v != x[2]]))
+    expect_identical(rf(paste(c("x", v, ""), collapse = "\n"), bigint = "character", col_types = "double")$x, as.numeric(v))
+  }
+  n <- 400000   # where the sample does not see it
+  y <- paste0("{\"x\":", replace(rep("0.5", n), 271000, x[2]), "}\n", collapse = "")
+  expect_identical(rf(y, bigint = "character")$x[271000], x[2])
+  y <- paste0("{\"x\":", replace(rep("0.5", n), 271000, "1.2.3"), "}\n", collapse = "")
+  expect_error(rf(y, bigint = "character"), "record 271000")
+})
