@@ -356,8 +356,12 @@ static const char* str0(SEXP x) { return XLENGTH(x) ? CHAR(STRING_ELT(x, 0)) : "
 static void apply_types(State& s) {
   Engine& e = s.e;
   auto find = [&](const std::string& n) -> int {
+    if (e.json()) {   // also if the column is there already, perhaps by another spelling of the key
+      std::string raw;
+      for (char c : n) { if (c == '\\' || c == '"') raw += '\\'; raw += c; }
+      return e.json_column(raw);
+    }
     for (size_t j = 0; j < e.cols.size(); j++) if (e.cols[j].name == n) return (int)j;
-    if (e.json()) return e.json_column(n);
     throw Error{"There is no column called \"" + utf8(n, e.opt.latin1) + "\"."};
   };
   for (size_t k = 0; k < s.ttypes.size(); k++) {
@@ -709,16 +713,6 @@ static SEXP read_body(void* data) {
     REPROTECT(old = R_NilValue, io);
     fill_dictionary_columns(s, enc);
     bool again = false;
-    GUARD({
-      for (size_t j = 0; j < e.cols.size(); j++) {
-        Col& c = e.cols[j];
-        if (!c.active) continue;
-        if (c.nbad) s.warn.push_back(format("Column '%s': %llu value%s could not be read as %s and became NA (first in row %llu).",
-            utf8(c.name, e.opt.latin1).c_str(), (unsigned long long)c.nbad.load(), c.nbad == 1 ? "" : "s", TYPE_NAME[c.type], (unsigned long long)c.bad_row.load() + 1));
-        if (c.inexact && c.cur == c.type) s.warn.push_back(format("Column '%s' has whole numbers above 2^53, which lose digits as double. "
-            "Use bigint = \"character\"%s to keep them.", utf8(c.name, e.opt.latin1).c_str(), c.type == T_DBL ? "" : " or \"integer64\""));
-      }
-    });
     // Hand lazy columns over to R, and turn the others into R strings.
     int eager = 0;
     for (size_t j = 0; j < e.cols.size(); j++) {
@@ -750,6 +744,15 @@ static SEXP read_body(void* data) {
     GUARD(again = e.settle());
     if (!again) break;
   }
+  GUARD({
+    for (size_t j = 0; j < e.cols.size(); j++) {
+      Col& c = e.cols[j];
+      if (c.nbad) s.warn.push_back(format("Column '%s': %llu value%s could not be read as %s and became NA (first in row %llu).",
+          utf8(c.name, e.opt.latin1).c_str(), (unsigned long long)c.nbad.load(), c.nbad == 1 ? "" : "s", TYPE_NAME[c.type], (unsigned long long)c.bad_row.load() + 1));
+      if (c.inexact && c.cur == c.type) s.warn.push_back(format("Column '%s' has whole numbers above 2^53, which lose digits as double. "
+          "Use bigint = \"character\"%s to keep them.", utf8(c.name, e.opt.latin1).c_str(), c.type == T_DBL ? "" : " or \"integer64\""));
+    }
+  });
 
   if (s.partial && e.ended()) { UNPROTECT(3); return Rf_ScalarLogical(NA_LOGICAL); }
 

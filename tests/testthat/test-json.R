@@ -131,3 +131,61 @@ test_that("only white space may follow a number, also outside the sample", {
   for (ok in c("", " ", "\t", "\r")) expect_identical(read(ok), 5L)
   for (bad in c("\001", "\v", " \f")) expect_error(read(bad), "record 30000")
 })
+
+test_that("one type for all columns also holds for a key that only col_select names", {
+  expect_identical(rf("{\"a\":1}\n", col_types = "character", col_select = c("a", "b")), data.frame(a = "1", b = NA_character_))
+  x <- sprintf("{\"id\":%d}", 1:3000)
+  x[1501] <- "{\"id\":1501,\"code\":12345678901234567890}"
+  everywhere({
+    d <- rf(paste0(x, "\n"), col_types = "character", col_select = c("code", "id"))
+    expect_identical(d$code, replace(rep(NA_character_, 3000), 1501, "12345678901234567890"))
+    expect_identical(d$id, as.character(1:3000))
+  })
+})
+
+test_that("selected keys are found behind the sample if they are written with escapes", {
+  x <- sprintf("{\"id\":%d}", 1:3000)
+  x[1501] <- "{\"\\u0069d\":-1,\"caf\\u00e9\":\"yes\",\"\\u006fther\":1}"
+  everywhere({
+    expect_warning(d <- rf(paste0(x, "\n"), col_select = c("caf\u00e9", "id")), NA)   # none about the other key
+    expect_identical(names(d), c("caf\u00e9", "id"))
+    expect_identical(d[[1]], replace(rep(NA_character_, 3000), 1501, "yes"))
+    expect_identical(d$id, replace(1:3000, 1501, -1L))
+  })
+})
+
+test_that("a key can be written with escapes in the sample and plainly behind it", {
+  x <- sprintf("{\"caf\\u00e9\":%d,\"a\\\\b\":%d}", 1:3000, 1:3000)
+  x[1501] <- "{\"caf\u00e9\":-5,\"\\u0061\\\\b\":-6}"
+  everywhere(for (select in list(NULL, c("caf\u00e9", "a\\b"))) {
+    d <- rf(paste0(x, "\n"), col_select = select)
+    expect_identical(d, setNames(data.frame(replace(1:3000, 1501, -5L), replace(1:3000, 1501, -6L)), c("caf\u00e9", "a\\b")))
+  })
+})
+
+test_that("a selected name with a backslash or a quote is found behind the sample", {
+  x <- sprintf("{\"id\":%d}", 1:3000)
+  x[1501] <- "{\"a\\\\b\":-5,\"c\\\"d\":-6}"
+  everywhere({
+    d <- rf(paste0(x, "\n"), col_select = c("a\\b", "c\"d"))
+    expect_identical(names(d), c("a\\b", "c\"d"))
+    expect_identical(c(d[[1]][1501], d[[2]][1501]), c(-5L, -6L))
+    d <- rf(paste0(x, "\n"), col_types = c("a\\b" = "character"))
+    expect_identical(d[["a\\b"]][1501], "-5")
+    expect_length(d, 3L)
+  })
+})
+
+test_that("a column that is read twice is warned about once, and only if that is still true", {
+  warned <- function(...) { w <- character(); withCallingHandlers(rf(...), warning = function(x) { w <<- c(w, conditionMessage(x)); invokeRestart("muffleWarning") }); w }
+  old <- options(readfast.chunk = 1024L)   # so that row 1501 is not in the sample
+  on.exit(options(old))
+  x <- sprintf("{\"a\":%d}\n", 1:3000)
+  x[1501] <- "{\"\\u0061\":\"worse\"}\n"
+  x[5] <- "{\"a\":\"bad\"}\n"
+  w <- warned(x, col_types = c(a = "integer"))
+  expect_length(w, 1L)
+  expect_match(w, "2 values could not be read as integer and became NA (first in row 5)", fixed = TRUE)
+  x[5] <- "{\"a\":9007199254740993}\n"
+  expect_length(warned(x), 0L)
+})
