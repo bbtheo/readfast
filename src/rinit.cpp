@@ -506,7 +506,8 @@ static SEXP read_body(void* data) {
   Engine& e = s.e;
   SEXP o = s.opts;
   // Lazy columns live outside R's heap, so R does not know when it is worth collecting them.
-  static uint64_t floor_bytes = 0;
+  static uint64_t floor_bytes = 0;   // what the last collection left
+  floor_bytes = std::min<uint64_t>(floor_bytes, live_bytes);   // some of it is gone since
   if (live_bytes > ((uint64_t)256 << 20) && live_bytes > 2 * floor_bytes) { R_gc(); floor_bytes = live_bytes; }
 
   GUARD({
@@ -608,8 +609,17 @@ static SEXP read_body(void* data) {
     s.out = cols;
     s.large = bytes > ((uint64_t)32 << 20);
     if (s.large) {
-      R_gc();
+      // One collection is due after so much is allocated. Doing it before the memory is used
+      // gives garbage back in time. From the second large read on, the result of an earlier one
+      // may be garbage: it goes first, so that malloc() can use its memory again. With dictionary
+      // columns the one that is due comes in allocate_rest().
+      static bool again = false;
+      if (again) R_gc();
       without_gc(allocate_numbers, &s);
+      bool dict = false;
+      for (Col& c : e.cols) dict |= c.active && c.type == T_STR && c.strmode == S_DICT;
+      if (!again && !dict) R_gc();
+      again = true;
     }
     allocate(s, false);
     parse_pass(&s);

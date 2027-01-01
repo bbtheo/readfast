@@ -843,7 +843,7 @@ void Engine::read_delim(Worker& w, const Chunk& c) {
     if (fit(i)) { convert(w, i, c); continue; }
     if (k.type == T_STR) {
       StrCol& s = w.str[i];
-      s.begin(k.dict.get(), k.lazy.get(), &mu_, c.row0, f.nrow);
+      s.begin(k.dict.get(), k.lazy.get(), c.row0, f.nrow);
       strings(s, f, j);
       s.end();
       continue;

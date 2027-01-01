@@ -94,6 +94,7 @@ struct Grouped {
 
 // Column whose R strings are only created when something looks at them.
 struct LazyCol {
+  std::mutex mu;               // for blocks, mem, bytes and blanks while reading
   std::vector<Block> blocks;   // sorted by row0 once the read has finished
   std::vector<char*> mem;
   uint64_t bytes = 0;          // allocated
@@ -168,7 +169,7 @@ class DictCol {
 class StrCol {
  public:
   StrMode mode = S_DICT;
-  void begin(DictCol* dict, LazyCol* lazy, std::mutex* mu, uint64_t row0, uint32_t nrow);
+  void begin(DictCol* dict, LazyCol* lazy, uint64_t row0, uint32_t nrow);
   void add(const char* p, uint32_t len);
   void add_na();
   void add_unescaped(const char* p, uint32_t len, char quote);  // collapses doubled quotes
@@ -181,7 +182,6 @@ class StrCol {
   struct Slot { uint64_t a, b; uint32_t len, code; };
   DictCol* shared_ = nullptr;
   LazyCol* lazy_ = nullptr;
-  std::mutex* mu_ = nullptr;
   uint32_t r_ = 0, nrow_ = 0;
   uint64_t row0_ = 0;
   // dictionary: the part of it that this worker has seen, with codes of its own. Those become

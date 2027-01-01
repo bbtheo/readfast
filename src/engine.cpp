@@ -254,7 +254,7 @@ char* StrCol::arena(size_t n) {
     anext_ = std::min<size_t>(anext_ * 2, (size_t)4 << 20);
     char* m = (char*)malloc(sz);
     if (!m) throw std::bad_alloc();
-    std::lock_guard<std::mutex> g(*mu_);
+    std::lock_guard<std::mutex> g(lazy_->mu);
     lazy_->mem.push_back(m);
     lazy_->bytes += sz;
     live_bytes += sz;
@@ -360,8 +360,8 @@ void DictCol::write(const Piece& b, StrCol& to) const {
   }
 }
 
-void StrCol::begin(DictCol* dict, LazyCol* lazy, std::mutex* mu, uint64_t row0, uint32_t nrow) {
-  shared_ = dict; lazy_ = lazy; mu_ = mu; row0_ = row0; nrow_ = nrow;
+void StrCol::begin(DictCol* dict, LazyCol* lazy, uint64_t row0, uint32_t nrow) {
+  shared_ = dict; lazy_ = lazy; row0_ = row0; nrow_ = nrow;
   r_ = 0;
   pos_ = 0;
   if (mode == S_DICT && dict->full()) mode = S_BLOCK;
@@ -471,7 +471,7 @@ void StrCol::end() {
   if (aused_ > acap_) aused_ = acap_;
   Block b;
   b.row0 = row0_; b.nrow = nrow_; b.ends = ends_; b.bytes = bytes_;
-  std::lock_guard<std::mutex> g(*mu_);
+  std::lock_guard<std::mutex> g(lazy_->mu);
   lazy_->blocks.push_back(b);
   lazy_->blanks += blanks_;
 }
@@ -679,7 +679,7 @@ void Engine::parse(const std::function<void()>& meanwhile) {
       const DictCol::Piece& b = c.dict->pieces[i];
       StrCol& s = w.str[j];
       s.mode = S_BLOCK;
-      s.begin(nullptr, c.lazy.get(), &mu_, b.row0, b.nrow);
+      s.begin(nullptr, c.lazy.get(), b.row0, b.nrow);
       c.dict->write(b, s);
       s.end();
     });
@@ -704,7 +704,7 @@ void Engine::convert(Worker& w, size_t j, const Chunk& c) {
   const size_t n = c.nrow;
   if (k.type == T_STR) {   // nothing but missing values; the calling thread may be setting k.dest
     StrCol& s = w.str[j];
-    s.begin(k.dict.get(), k.lazy.get(), &mu_, c.row0, c.nrow);
+    s.begin(k.dict.get(), k.lazy.get(), c.row0, c.nrow);
     for (size_t r = 0; r < n; r++) s.add_na();
     s.end();
     return;
