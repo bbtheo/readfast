@@ -20,6 +20,11 @@ test_that("compressed files, connections, URLs and odd paths", {
   expect_identical(read_fast(paste0("file://", normalizePath(p("f.csv")))), want)
   expect_error(read_fast(p("nope.csv")), "does not exist")
   expect_error(read_fast(dir), "does not exist")
+  if (nzchar(Sys.which("zip"))) {   # unpacked in a directory of its own, which has to go as well
+    old <- setwd(dir); utils::zip("f.zip", "f.csv", flags = "-q"); setwd(old)
+    expect_identical(read_fast(p("f.zip")), want)
+    expect_identical(attr(read_fast_schema(p("f.zip")), "rows"), 2)
+  }
   expect_length(list.files(tempdir(), "^readfast-"), 0L)
   file.create(p("empty")); expect_identical(dim(read_fast(p("empty"))), c(0L, 0L))
   unlink(dir, recursive = TRUE)
@@ -115,4 +120,40 @@ test_that("connections that are already open", {
     }
     expect_identical(read_fast(open(f)), data.frame(a = 1L, b = "x"))
   }
+})
+
+test_that("bzip2 and zstd files that end too early are an error", {
+  bytes <- charToRaw(paste0("a\n", paste(1:200000, collapse = "\n"), "\n"))
+  z <- tempfile()
+  kinds <- list(bzfile = bzfile, zstd = if (exists("zstdfile", baseenv())) get("zstdfile", baseenv()))
+  for (open in kinds[lengths(kinds) > 0]) {
+    con <- tryCatch(open(z, "wb"), error = function(e) NULL)   # R may be built without it
+    if (is.null(con)) next
+    writeBin(bytes, con); close(con)
+    whole <- readBin(z, "raw", 1e8); k <- length(whole)
+    expect_identical(read_fast(z)$a, 1:200000)
+    writeBin(c(whole, whole), z)
+    expect_identical(nrow(read_fast(z, header = TRUE, col_types = "character")), 400001L)
+    for (n in c(1, 3, 10, 1000)) {   # the second part has only begun
+      writeBin(c(whole, whole[seq_len(n)]), z)
+      expect_error(read_fast(z), "damaged or incomplete", info = n)
+    }
+    if (identical(open, bzfile)) {   # something else behind the data, which R warns about
+      writeBin(c(whole, raw(20000)), z)
+      expect_identical(suppressWarnings(read_fast(z))$a, 1:200000)
+    }
+    for (n in c(5, 100, k %/% 2, k %/% 2 + 1, k - 5, k - 4, k - 1)) {
+      writeBin(whole[seq_len(n)], z)
+      expect_error(read_fast(z), "damaged or incomplete", info = n)
+    }
+  }
+  expect_length(list.files(tempdir(), "^readfast-"), 0L)
+  unlink(z)
+})
+
+test_that("a full disk is an error", {
+  skip_if_not(file.exists("/dev/full") && file.exists("/proc/self/fd"))
+  con <- rawConnection(charToRaw(strrep("a,b\n", 5000)))
+  on.exit(close(con))
+  expect_error(suppressWarnings(readfast:::copy_connection(con, "/dev/full")), "full")
 })

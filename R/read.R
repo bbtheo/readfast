@@ -116,7 +116,7 @@ read_fast <- function(file, format = c("auto", "delim", "json", "ndjson", "lines
     if (!is.character(file)) stop("`file_col` needs `file` to be paths or URLs.", call. = FALSE)
   }
   src <- as_sources(file)
-  if (length(src$temp)) on.exit(unlink(src$temp), add = TRUE)
+  if (length(src$temp)) on.exit(unlink(src$temp, recursive = TRUE), add = TRUE)
   res <- .Call(C_rf_read, src$data, opts, FALSE)
   if (is.null(res)) go_on_interrupt()
   for (w in res[[3L]]) warning(w, call. = FALSE)
@@ -181,7 +181,7 @@ read_fast_schema <- function(file, ...) {
   o[c("format", "bigint", "encoding")] <- lapply(o[c("format", "bigint", "encoding")], `[`, 1L)
   o[names(args)] <- args
   src <- as_sources(file)
-  on.exit(unlink(src$temp), add = TRUE)
+  on.exit(unlink(src$temp, recursive = TRUE), add = TRUE)
   r <- .Call(C_rf_read, src$data, do.call(make_opts, unname(o[known])), TRUE)
   if (is.null(r)) go_on_interrupt()
   structure(data.frame(name = r[[1L]], type = r[[2L]]), rows = r[[3L]], format = r[[4L]],
@@ -316,15 +316,20 @@ as_source <- function(file) {
     kind <- .Call(C_rf_kind, path)
   }
   if (kind == 3L) {
-    inside <- utils::unzip(path, list = TRUE)$Name
-    if (length(inside) != 1L)
-      stop("The zip file must contain exactly one file, not ", length(inside), ".", call. = FALSE)
+    inside <- utils::unzip(path, list = TRUE)
+    if (nrow(inside) != 1L)
+      stop("The zip file must contain exactly one file, not ", nrow(inside), ".", call. = FALSE)
     dir <- new_temp()
     path <- utils::unzip(path, exdir = dir)
+    check_size(path, inside$Length)
   } else if (kind == 2L) {
+    # R does not tell when bzip2 or zstd data end too early or are damaged.
+    size <- .Call(C_rf_full_size, path)
     con <- gzfile(path, "rb")
     on.exit(close(con), add = TRUE)
     path <- copy_connection(con, new_temp())
+    if (!is.na(size) && size != file.size(path))
+      stop(if (is.character(file)) paste0(file, ": "), "The compressed data are damaged or incomplete.", call. = FALSE)
   }
   done <- TRUE
   list(data = enc2native(path), temp = temp)
@@ -336,18 +341,31 @@ copy_connection <- function(con, path) {
     on.exit(close(con), add = TRUE)
   }
   out <- file(path, "wb")
-  on.exit(close(out), add = TRUE)
+  open <- TRUE
+  on.exit(if (open) close(out), add = TRUE)
   text <- summary(con)$text == "text"   # as it was opened, by us or before
+  size <- 0
   repeat {
     if (text) {
       x <- readLines(con, 65536L, warn = FALSE)
       if (!length(x)) break
       writeLines(x, out, useBytes = TRUE)
+      size <- size + sum(nchar(x, "bytes")) + length(x)
     } else {
       x <- readBin(con, "raw", 4194304L)
       if (!length(x)) break
       writeBin(x, out)
+      size <- size + length(x)
     }
   }
+  open <- FALSE
+  close(out)
+  check_size(path, size)
   path
+}
+
+# R only warns when a disk is full, and nobody would notice that rows are missing.
+check_size <- function(path, size) {
+  if (!identical(file.size(path), as.double(size)))
+    stop("The temporary file could not be written in full. The disk of ", dirname(path), " may be full.", call. = FALSE)
 }
