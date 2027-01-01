@@ -321,7 +321,8 @@ void Engine::detect_first(Worker& worker, uint32_t file) {
     if (b.eof || want > ((size_t)64 << 20)) break;
     size_t lines = 0;
     for (const char* q = b.p; lines < 3 && (q = (const char*)memchr(q, d.eol, (size_t)(b.p + b.avail - q))); q++) lines++;
-    if (lines >= 3) break;
+    // The first row must be there in full, also if it has line ends inside quotes.
+    if (lines >= 3 && (b.avail > (8u << 20) || line_end(b.p, b.p + b.avail, d, d.quote && opt.format != F_LINES) < b.p + b.avail)) break;
   }
   const char *p = b.p, *e = p + b.avail;
   if (memchr(p, 0, b.avail))
@@ -461,6 +462,8 @@ void Engine::detect_first(Worker& worker, uint32_t file) {
     }
     header = all_text || clash;
   }
+
+  if (b.eof && rows.open && rows.size() == 1) header = false;   // then count() tells which quote is never closed
 
   const size_t last = rows.size() - 1;
   if (rows[last].size()) row_bytes = (uint64_t)(rows[last].back().second - p) / (last + 1) + 1;
