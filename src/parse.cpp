@@ -307,6 +307,11 @@ Type classify(const char* s, const char* e, const Dialect& d) {
   return T_STR;
 }
 
+int slow_bool(const char* s, const char* e, const Dialect& d, bool no_values, int32_t* out) {
+  if (typed_na(s, e, d)) { *out = NA.i; return 0; }
+  return no_values || !parse_bool(s, e, out);
+}
+
 int slow_int(const char* s, const char* e, const Dialect& d, bool lz_ok, int32_t* out) {
   if (typed_na(s, e, d)) { *out = NA.i; return 0; }
   Num n;

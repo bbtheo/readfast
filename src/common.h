@@ -43,6 +43,8 @@ inline uint16_t load2(const char* p) { uint16_t x; memcpy(&x, p, 2); return x; }
 struct NaVals { int32_t i; double d; };
 extern NaVals NA;
 
+bool parse_bool(const char* s, const char* e, int32_t* out);
+
 // Strings that mean "missing".
 struct NaSet {
   int n = 0;
@@ -50,11 +52,14 @@ struct NaSet {
   uint32_t len[32];
   uint64_t lenmask = 0;  // bit k set when some NA string has length k (k < 64)
   bool value = false;    // one of them, such as -999, could also be read as a number or a date
+  bool logical = false;  // one of them could also be read as TRUE or FALSE
   void add(const char* p) {
     s[n] = p;
     len[n] = (uint32_t)strlen(p);
     if (len[n] < 64) lenmask |= (uint64_t)1 << len[n];
     if (strchr("+-.,0123456789", *p) && strpbrk(p, "0123456789")) value = true;
+    int32_t b;
+    if (parse_bool(p, p + len[n], &b)) logical = true;
     n++;
   }
   bool has(const char* p, size_t l) const {
@@ -107,6 +112,8 @@ struct Kernels {
   // Dates, or with `clock` datetimes.
   size_t (*times)(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
                   const Dialect& d, bool clock, double* out);
+  size_t (*bools)(const char* buf, const uint32_t* ix, size_t stride, size_t n, bool cr,
+                  const Dialect& d, bool no_values, int32_t* out);
   // For each 64-byte block: quotes, backslashes, [ or {, ] or }.
   void (*marks)(const char* p, size_t blocks, uint64_t (*out)[4]);
 };
@@ -131,7 +138,6 @@ double make_double(uint64_t m, int64_t exp10, bool neg, bool truncated,
                    const char* s, const char* e, char dec);
 bool parse_date(const char* s, const char* e, double* out);
 bool parse_dttm(const char* s, const char* e, double* out);
-bool parse_bool(const char* s, const char* e, int32_t* out);
 
 // Strips blanks and surrounding quotes. Returns true when the field is missing.
 // *quoted is set when it was quoted.
@@ -141,6 +147,7 @@ Type classify(const char* s, const char* e, const Dialect& d);
 
 // parse_date() and parse_dttm() may read up to 28 bytes from s, whatever e is.
 // Slow paths for the column loops: 0 = value (or NA) stored, 1 = not this type.
+int slow_bool(const char* s, const char* e, const Dialect& d, bool no_values, int32_t* out);
 int slow_int(const char* s, const char* e, const Dialect& d, bool lz_ok, int32_t* out);
 int slow_dbl(const char* s, const char* e, const Dialect& d, bool lz_ok, double* out);
 // Set by slow_dbl() when it meets a whole number above 2^53. None of the fast loops takes those.
