@@ -416,3 +416,10 @@ test_that("a single column of datetimes or times stays one column", {
     expect_identical(rf(c(rep("12:30:00\n", 30), "NA\n"))$V1, c(rep("12:30:00", 30), NA))
   })
 })
+
+test_that("of several bad rows the first is reported", {
+  x <- rep("1234567,1234567", 65536)
+  x[c(8190, 8196)] <- "1234567"   # the end of one piece of the file and the start of the next
+  txt <- charToRaw(paste0(x, "\n", collapse = ""))
+  for (i in 1:50) expect_error(read_fast(txt, header = FALSE, threads = 4), "Row 8190 ")
+})

@@ -415,7 +415,7 @@ template <class F> void Engine::run(int threads, F f) {
   while ((int)workers_.size() < threads) workers_.emplace_back(new Worker);
   auto body = [&](int id) {
     try { f(id); }
-    catch (const Error& e) { fail(e.msg); }
+    catch (const Error& e) { fail(e.msg, e.at); }
     catch (const std::bad_alloc&) { fail("Out of memory."); }
     catch (const std::exception& e) { fail(e.what()); }
   };
@@ -544,10 +544,12 @@ void Engine::parse(Consumer* cons) {
     if (!c.nrow) return;
     o->row0 = c.row0;
     o->nrow = c.nrow;
-    named(c.file, [&] {
-      if (json()) read_json(*workers_[(size_t)id], c, o);
-      else read_delim(*workers_[(size_t)id], c, o);
-    });
+    try {
+      named(c.file, [&] {
+        if (json()) read_json(*workers_[(size_t)id], c, o);
+        else read_delim(*workers_[(size_t)id], c, o);
+      });
+    } catch (const Error& e) { throw Error{e.msg, i + 1}; }
   };
   auto wake = [&] { std::lock_guard<std::mutex> g(qm); ready.notify_all(); freed.notify_all(); };
 
@@ -559,15 +561,22 @@ void Engine::parse(Consumer* cons) {
     for (size_t i; !stop_ && (i = next++) < chunks.size();) {
       if (!eager) { work(id, spare[(size_t)id][0], i); continue; }
       ChunkOut* o;
+      std::unique_ptr<ChunkOut> last;   // once another thread failed: this chunk may hold an earlier error
       {
         std::unique_lock<std::mutex> l(qm);
         freed.wait(l, [&] { return stop_ || !spare[(size_t)id].empty(); });
-        if (stop_) return;
-        o = spare[(size_t)id].back();
-        spare[(size_t)id].pop_back();
+        if (spare[(size_t)id].empty()) {
+          last.reset(new ChunkOut);
+          last->str.resize(cols.size());
+          o = last.get();
+        } else {
+          o = spare[(size_t)id].back();
+          spare[(size_t)id].pop_back();
+        }
       }
       o->nrow = 0;
       work(id, o, i);
+      if (last) return;
       std::lock_guard<std::mutex> l(qm);
       if (o->nrow) { queue.push_back(o); ready.notify_one(); }
       else spare[(size_t)id].push_back(o);
@@ -615,7 +624,7 @@ void Engine::parse(Consumer* cons) {
   std::vector<std::thread> pool;
   auto guard = [&](const std::function<void()>& f) {
     try { f(); }
-    catch (const Error& e) { fail(e.msg); }
+    catch (const Error& e) { fail(e.msg, e.at); }
     catch (const std::bad_alloc&) { fail("Out of memory."); }
     catch (const std::exception& e) { fail(e.what()); }
     if (stop_) wake();
