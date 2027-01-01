@@ -261,6 +261,8 @@ class Engine {
   int json_column(const std::string& raw);   // finds or adds the column for a key
   bool extend = true;               // JSON: keys missing from the sample become columns
   int nthreads(uint64_t bytes) const;
+  void fill_columns();              // fill = TRUE: columns that only later rows have
+  bool int64(const Col& c) const { return opt.big == BIG_INT64 || (c.forced && c.type == T_I64); }
   bool json() const { return opt.format == F_JSON || opt.format == F_NDJSON; }
 
  private:
@@ -269,6 +271,7 @@ class Engine {
   std::vector<std::string> head_;   // header of the first file
   bool header_ = false;
   bool crlf_ = false;
+  bool filled_ = false;
   std::atomic<bool> stop_{false};
   std::mutex mu_;
   uint64_t err_row_ = UINT64_MAX;

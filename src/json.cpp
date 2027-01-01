@@ -472,7 +472,7 @@ void Engine::read_json(Worker& w, const Chunk& c, ChunkOut* o) {
     const Slot& s = slot[j];
     if (s.type == T_STR) w.str[j].push_na();
     else if (s.type <= T_INT) ((int32_t*)s.dest)[r] = NA.i;
-    else if (s.type == T_I64 && opt.big == BIG_INT64) { int64_t v = INT64_MIN; memcpy(s.dest + 8 * (size_t)r, &v, 8); }
+    else if (s.type == T_I64 && (opt.big == BIG_INT64 || s.forced)) { int64_t v = INT64_MIN; memcpy(s.dest + 8 * (size_t)r, &v, 8); }
     else ((double*)s.dest)[r] = NA.d;
   };
   // Stores v as the column's type. False when it does not fit.
@@ -500,7 +500,7 @@ void Engine::read_json(Worker& w, const Chunk& c, ChunkOut* o) {
       case T_I64: {
         int64_t x;
         if ((v.kind != J_NUM && !(text && s.forced)) || !K->i64s(buf, ix + 1, 1, 1, false, d, s.forced, &x)) return false;
-        if (opt.big == BIG_INT64) { memcpy(dd, &x, 8); return true; }
+        if (opt.big == BIG_INT64 || s.forced) { memcpy(dd, &x, 8); return true; }
         if (x > (int64_t)MAX_EXACT || x < -(int64_t)MAX_EXACT) {
           if (opt.big == BIG_CHAR) return false;
           if (!cols[j].inexact) cols[j].inexact = true;

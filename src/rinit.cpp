@@ -316,6 +316,7 @@ static void apply_types(State& s) {
     size_t j;
     if (!s.tnames.empty() && !s.tnames[k].empty()) j = (size_t)find(s.tnames[k]);
     else if (s.ttypes.size() == 1) {
+      if (s.ttypes[0] == T_NA) break;   // "guess"
       for (Col& c : e.cols) { c.type = (Type)s.ttypes[0]; c.forced = true; }
       break;
     } else {
@@ -342,6 +343,7 @@ static void apply_types(State& s) {
 static void prepare(State& s) {
   Engine& e = s.e;
   e.detect();
+  e.fill_columns();
   if (!e.json()) apply_types(s);
   e.count();
   e.infer();
@@ -494,7 +496,7 @@ static SEXP read_body(void* data) {
     for (R_xlen_t j = 0; j < n; j++) {
       const Col& c = e.cols[(size_t)j];
       SET_STRING_ELT(nm, j, Rf_mkCharLenCE(c.name.data(), (int)c.name.size(), s.c.enc));
-      SET_STRING_ELT(tp, j, Rf_mkChar(c.type == T_I64 && e.opt.big != BIG_INT64 ? "double" : TYPE_NAME[c.type]));
+      SET_STRING_ELT(tp, j, Rf_mkChar(c.type == T_I64 && !e.int64(c) ? "double" : TYPE_NAME[c.type]));
     }
     SET_VECTOR_ELT(out, 2, Rf_ScalarReal((double)e.nrow));
     SET_VECTOR_ELT(out, 3, Rf_mkString(e.opt.format == F_NDJSON ? "ndjson" : e.opt.format == F_JSON ? "json" : e.opt.format == F_LINES ? "lines" : "delim"));
@@ -585,7 +587,7 @@ static SEXP read_body(void* data) {
     SET_VECTOR_ELT(out, (R_xlen_t)k, v);
     SET_STRING_ELT(names, (R_xlen_t)k++, Rf_mkCharLenCE(c.name.data(), (int)c.name.size(), s.c.enc));
     if (c.type == T_DATE) Rf_setAttrib(v, R_ClassSymbol, Rf_mkString("Date"));
-    if (c.type == T_I64 && e.opt.big == BIG_INT64) Rf_setAttrib(v, R_ClassSymbol, Rf_mkString("integer64"));
+    if (c.type == T_I64 && e.int64(c)) Rf_setAttrib(v, R_ClassSymbol, Rf_mkString("integer64"));
     if (c.type == T_DTTM) {
       SEXP k2 = PROTECT(Rf_allocVector(STRSXP, 2));
       SET_STRING_ELT(k2, 0, Rf_mkChar("POSIXct"));

@@ -348,3 +348,32 @@ test_that("a \\n inside quotes near the top does not pass for the line end", {
   # \r\r\n, which Windows makes of \r\n in text mode
   for (n in c(1, 5000)) expect_identical(rf(paste0("a,", strrep("c", n), "\r\r\n1,2\r\r\n3,4\r\r\n"))[[1]], c(1L, 3L))
 })
+
+test_that("types and selections that meet other arguments", {
+  # Chosen and skipped at once
+  for (x in c("a,b\n1,2\n", '{"a":1,"b":2}'))
+    expect_identical(rf(x, col_select = c("b", "a"), col_types = c(b = "skip")), data.frame(a = 1L))
+  # "guess" for all
+  expect_identical(rf("a,b\n1,x\n", col_types = "guess"), data.frame(a = 1L, b = "x"))
+  # Columns that only a later row has
+  x <- paste0("id,a\n", strrep("1,2\n", 1000), "007,x,3\n")
+  expect_identical(vapply(rf(x, fill = TRUE, col_types = "character"), class, ""), c(id = "character", a = "character", V3 = "character"))
+  expect_identical(rf(x, fill = TRUE, col_select = c("V3", "id"))[1001, 1], 3L)
+  expect_identical(rf(x, fill = TRUE, col_types = c("character", "skip", "double"))$V3[1001], 3)
+  expect_named(rf(x, fill = TRUE, col_select = "a"), "a")
+  expect_identical(rf("a\nb\n\nc\n", format = "lines", fill = TRUE), data.frame(line = c("a", "b", "", "c")))
+  # integer64 for one column only
+  for (x in c("a,b\n1,12345678901\n,5\n", '{"a":1,"b":12345678901}\n{"b":5}')) {
+    d <- rf(x, col_types = c(a = "integer64"))
+    expect_s3_class(d$a, "integer64")
+    expect_identical(is.na(unclass(d$a) == 0), c(FALSE, FALSE))
+    expect_identical(d$b, c(12345678901, 5))
+  }
+})
+
+test_that("a given decimal mark is not taken for the delimiter", {
+  everywhere({
+    expect_identical(rf("x\n1,5\n2,5\n", dec = ","), data.frame(x = c(1.5, 2.5)))
+    expect_identical(rf("1,5;2,5\n3,5;4,5\n", dec = ","), data.frame(V1 = c(1.5, 3.5), V2 = c(2.5, 4.5)))
+  })
+})
