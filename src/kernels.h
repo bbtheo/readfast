@@ -330,6 +330,52 @@ static uint32_t unescape(char* to, const char* p, uint32_t len, char quote) {
 }
 
 // ---- JSON structure ----
+// The commas and brackets. A bit more turns [ into { and ] into }.
+static inline uint64_t structure(const V64& v) {
+#if defined(RF_AVX2)
+  const __m256i comma = _mm256_set1_epi8(','), open = _mm256_set1_epi8('{'), close = _mm256_set1_epi8('}'), bit = _mm256_set1_epi8(0x20);
+  const __m256i a = _mm256_or_si256(v.a, bit), b = _mm256_or_si256(v.b, bit);
+  const __m256i x = _mm256_or_si256(_mm256_cmpeq_epi8(v.a, comma), _mm256_or_si256(_mm256_cmpeq_epi8(a, open), _mm256_cmpeq_epi8(a, close)));
+  const __m256i y = _mm256_or_si256(_mm256_cmpeq_epi8(v.b, comma), _mm256_or_si256(_mm256_cmpeq_epi8(b, open), _mm256_cmpeq_epi8(b, close)));
+  return (uint32_t)_mm256_movemask_epi8(x) | ((uint64_t)(uint32_t)_mm256_movemask_epi8(y) << 32);
+#elif defined(__SSE2__)
+  const __m128i comma = _mm_set1_epi8(','), open = _mm_set1_epi8('{'), close = _mm_set1_epi8('}'), bit = _mm_set1_epi8(0x20);
+  uint64_t m = 0;
+  for (int i = 0; i < 4; i++) {
+    const __m128i a = _mm_or_si128(v.v[i], bit);
+    const __m128i x = _mm_or_si128(_mm_cmpeq_epi8(v.v[i], comma), _mm_or_si128(_mm_cmpeq_epi8(a, open), _mm_cmpeq_epi8(a, close)));
+    m |= (uint64_t)(uint32_t)_mm_movemask_epi8(x) << (16 * i);
+  }
+  return m;
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+  const uint8x16_t comma = vdupq_n_u8(','), open = vdupq_n_u8('{'), close = vdupq_n_u8('}'), bit = vdupq_n_u8(0x20);
+  uint8x16_t x[4];
+  for (int i = 0; i < 4; i++) {
+    const uint8x16_t a = vorrq_u8(v.v[i], bit);
+    x[i] = vorrq_u8(vceqq_u8(v.v[i], comma), vorrq_u8(vceqq_u8(a, open), vceqq_u8(a, close)));
+  }
+  return mask64(x[0], x[1], x[2], x[3]);
+#else
+  return eq(v, ',') | eq2(v, '{', '[') | eq2(v, '}', ']');
+#endif
+}
+
+static uint32_t* tokens(const char* p, size_t len, uint32_t base, bool* backslash, uint32_t* out) {
+  uint64_t in = 0, carry = 0, any = 0;
+  for (size_t i = 0; i < len; i += 64) {
+    const V64 v = load64(p + i);
+    const uint64_t valid = len - i >= 64 ? ~(uint64_t)0 : ((uint64_t)1 << (len - i)) - 1;
+    const uint64_t bs = eq(v, '\\');
+    any |= bs;
+    const uint64_t q = eq(v, '"') & ~escaped(bs, &carry);
+    const uint64_t st = prefix_xor(q) ^ in;       // from an opening quote to just before the closing one
+    in = (uint64_t)((int64_t)st >> 63);
+    out = emit((q | bs | structure(v)) & ~st & valid, base + (uint32_t)i, out);
+  }
+  *backslash = any != 0;
+  return out;
+}
+
 static void marks(const char* p, size_t blocks, uint64_t (*out)[4]) {
   for (size_t i = 0; i < blocks; i++) {
     V64 v = load64(p + 64 * i);

@@ -12,6 +12,10 @@ static inline uint8x16_t vandq_u8(uint8x16_t a, uint8x16_t b) {
   for (int i = 0; i < 16; i++) a.b[i] &= b.b[i];
   return a;
 }
+static inline uint8x16_t vorrq_u8(uint8x16_t a, uint8x16_t b) {
+  for (int i = 0; i < 16; i++) a.b[i] |= b.b[i];
+  return a;
+}
 static inline uint8x16_t vceqq_u8(uint8x16_t a, uint8x16_t b) {
   for (int i = 0; i < 16; i++) a.b[i] = a.b[i] == b.b[i] ? 0xff : 0;
   return a;
