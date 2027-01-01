@@ -114,6 +114,17 @@ test_that("lines of blanks are found beyond the first 512 bytes", {
   expect_equal(read_fast(charToRaw(x))$a, rep(1:2, each = 200))
 })
 
+test_that("values nested more than 1024 levels deep do not hide the records after them", {
+  deep <- function(n) paste0(strrep("[", n), strrep("]", n))
+  for (n in c(1000, 1024, 1500, 5000)) for (chunk in c(1024L, 4096L)) {
+    old <- options(readfast.chunk = chunk)
+    x <- paste0('{"a":', 1:5, ',"b":', c(deep(n), 1, deep(n), deep(n), 2), "}")
+    for (text in c(paste0("[", paste(x, collapse = ","), "]"), paste(x, collapse = " ")))
+      expect_identical(read_fast(charToRaw(text), format = "json")$a, 1:5)
+    options(old)
+  }
+})
+
 test_that("only white space may follow a number, also outside the sample", {
   x <- sprintf('{"i":%d,"p":"padding"}', 1:60000)
   read <- function(bad) { x[30000] <- sprintf('{"i":5%s,"p":"padding"}', bad); read_fast(charToRaw(paste0(x, "\n", collapse = "")))$i[30000] }

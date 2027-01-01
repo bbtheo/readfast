@@ -150,9 +150,10 @@ struct Scan {
 };
 }
 
-static void scan(const char* p, size_t len, bool in_string, bool esc, Scan* o) {
+// from: depth at p, if known. Objects at a depth of LEVELS or more are not noted.
+static void scan(const char* p, size_t len, bool in_string, bool esc, Scan* o, int from = 0) {
   Level lv[(size_t)LEVELS * 2] = {};
-  int depth = 0, lo = LEVELS, hi = -LEVELS;
+  int depth = from, lo = LEVELS, hi = -LEVELS;
   uint64_t in = in_string ? ~(uint64_t)0 : 0, carry = esc, m[32][4];
   for (size_t b = 0; b < len; b += sizeof m / 4 / 8 * 64) {
     size_t blocks = std::min<size_t>(32, (len - b + 63) / 64);
@@ -182,8 +183,8 @@ static void scan(const char* p, size_t len, bool in_string, bool esc, Scan* o) {
   }
   o->in_string = in_string;
   o->odd = (in != 0) != in_string;
-  o->delta = depth;
-  o->lo = lo;
+  o->delta = depth - from;
+  o->lo = lo - from;
   o->level.clear();
   if (lo <= hi) o->level.assign(lv + lo + LEVELS, lv + hi + LEVELS + 1);
 }
@@ -265,9 +266,9 @@ void Engine::count_json() {
       if (f.format == F_NDJSON) { rows += c.total = (uint32_t)cnt[i].rows[0]; continue; }
       named(c.file, [&] {
         if (c.off == f.start) { in = false; depth = 0; }
-        if (sc[i].in_string != in) {   // guessed wrong
+        if (sc[i].in_string != in || depth >= LEVELS) {   // guessed wrong, or too deep to note what follows
           w.buf.load(open(w, c.file), c.off, C + 64, f.start, '\n');
-          scan(w.buf.p, std::min(C, w.buf.avail), in, esc[i], &sc[i]);
+          scan(w.buf.p, std::min(C, w.buf.avail), in, esc[i], &sc[i], (int)depth);
         }
         int64_t k = -depth - sc[i].lo;
         if (k >= 0 && k < (int64_t)sc[i].level.size()) {
