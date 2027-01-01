@@ -59,6 +59,24 @@ test_that("lazy strings behave like ordinary ones", {
   expect_identical(rf(txt, lazy = FALSE)$x, x)
 })
 
+test_that("a finalizer can use a lazy column while rows are taken from it", {
+  skip_on_cran()   # a collection comes only once lazy columns hold 256 MB
+  u <- paste0(1:10000, strrep("x", 4000))
+  x <- rf(c("a\n", paste0(u, "\n")))$a
+  i <- 10000:1
+  held <- list()
+  used <- FALSE
+  for (k in 1:12) {
+    local({ col <- x; reg.finalizer(new.env(), function(e) { used <<- TRUE; sort(col) }) })
+    y <- x[i]
+    held[[k]] <- x
+    x <- y
+    if (used) break
+  }
+  expect_true(used)
+  expect_identical(y[1:10000], if (k %% 2) rev(u) else u)
+})
+
 test_that("strings are the same whichever way they are made", {
   n <- 20000
   x <- sprintf("a%d-%s", sample(n), strrep("\u00e9", sample(0:9, n, TRUE)))

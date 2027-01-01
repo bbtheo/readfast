@@ -533,6 +533,24 @@ test_that("a dictionary column with too many distinct strings goes on as text", 
   }
 })
 
+test_that("rows taken from a lazy column stay right", {
+  set.seed(1)
+  x <- paste0("value ", sample(1e6, 30000), strrep("z", sample(0:40, 30000, TRUE)))
+  x[sample(30000, 500)] <- NA
+  x[sample(30000, 500)] <- ""
+  txt <- charToRaw(paste0(c("x", ifelse(is.na(x), "NA", x)), "\n", collapse = ""))
+  for (n in c(1, 4)) {
+    d <- read_fast(txt, threads = n, na = "NA", format = "delim")
+    expect_true(.Call(readfast:::C_rf_is_lazy, d$x))
+    for (i in 1:12) {   # from some point on the strings are made instead
+      k <- switch(i %% 4 + 1, sample(30000), sample(30000, 20000), sample(c(NA, 1:30010), 40000, TRUE), which(seq_along(x) %% 2 == 0) + 0.5)
+      y <- d$x[k]
+      if (i %% 3) expect_identical(y, x[k]) else expect_identical(y[20000:1], x[k][20000:1])
+    }
+    expect_identical(d$x, x)
+  }
+})
+
 test_that("text that turns out to differ is rewritten by more threads than read it", {
   ids <- do.call(paste0, expand.grid(c(letters, LETTERS), c(letters, LETTERS), c(letters, LETTERS)))
   x <- unlist(lapply(0:15, function(i) c(rep("aaa", 400), rep_len(ids[i * 7000 + 1:7000], 15984))))
