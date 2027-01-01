@@ -184,7 +184,8 @@ read_fast_schema <- function(file, ...) {
   on.exit(unlink(src$temp, recursive = TRUE), add = TRUE)
   r <- .Call(C_rf_read, src$data, do.call(make_opts, unname(o[known])), TRUE)
   if (is.null(r)) go_on_interrupt()
-  structure(data.frame(name = r[[1L]], type = r[[2L]]), rows = r[[3L]], format = r[[4L]],
+  structure(list(name = r[[1L]], type = r[[2L]]), class = "data.frame",   # data.frame() is slow
+            row.names = .set_row_names(length(r[[1L]])), rows = r[[3L]], format = r[[4L]],
             delim = if (r[[4L]] == "delim") r[[5L]])
 }
 
@@ -200,6 +201,27 @@ type_codes <- c(guess = 0L, logical = 1L, integer = 2L, integer64 = 3L, double =
 
 make_opts <- function(format, delim, header, col_types, col_select, na, quote, dec, skip,
                       comment, n_max, fill, trim, lazy, bigint, encoding, threads) {
+  # Checking everything takes longer than reading a tiny file. Most calls leave these alone.
+  if (is.null(delim) && (isTRUE(lazy) || isFALSE(lazy)) &&
+      identical(list(header, col_types, col_select, na, quote, dec, skip, comment, n_max, fill,
+                     trim, bigint, encoding), usual)) {
+    o <- usual_opts
+    if (!identical(format, "auto")) o$format <- match(format, c("auto", "delim", "json", "ndjson", "lines")) - 1L
+    o$lazy <- lazy
+    if (is.null(threads)) threads <- .Call(C_rf_cores)
+    else if (!is.numeric(threads) || length(threads) != 1L || is.na(threads) || threads < 0)
+      stop("`threads` must be a number of at least 0.", call. = FALSE)
+    o$threads <- max(1L, as.integer(threads))
+    chunk <- getOption("readfast.chunk")
+    if (!is.null(chunk)) o$chunk <- as.integer(chunk) %/% 64L * 64L
+    return(o)
+  }
+  all_opts(format, delim, header, col_types, col_select, na, quote, dec, skip, comment, n_max,
+           fill, trim, lazy, bigint, encoding, threads)
+}
+
+all_opts <- function(format, delim, header, col_types, col_select, na, quote, dec, skip,
+                     comment, n_max, fill, trim, lazy, bigint, encoding, threads) {
   one_char <- function(x, name) {
     if (!is.character(x) || length(x) != 1L || is.na(x) || nchar(x, "bytes") != 1L)
       stop(sprintf("`%s` must be a single-byte character.", name), call. = FALSE)
@@ -261,6 +283,11 @@ make_opts <- function(format, delim, header, col_types, col_select, na, quote, d
   }
   opts
 }
+
+usual <- list(NA, NULL, NULL, c("", "NA"), "\"", NULL, 0, "", Inf, FALSE, TRUE, "double", "UTF-8")
+usual_opts <- all_opts("auto", NULL, NA, NULL, NULL, c("", "NA"), "\"", NULL, 0, "", Inf, FALSE,
+                       TRUE, TRUE, "double", "UTF-8", 1L)
+usual_opts$chunk <- 131072L   # not what the option says while the package is being built
 
 # Returns the paths or raw vector to read, and temporary files to delete afterwards.
 as_sources <- function(file) {

@@ -9,6 +9,9 @@
 #else
 #define FSEEK(f, o) fseeko(f, (off_t)(o), SEEK_SET)
 #endif
+#ifdef __linux__
+#include <sched.h>
+#endif
 #include <sys/types.h>
 #include <sys/stat.h>
 #define R_NO_REMAP
@@ -787,7 +790,14 @@ extern "C" SEXP rf_many(SEXP n) {
 
 // The number of threads to use by default.
 extern "C" SEXP rf_cores() {
-  int n = (int)std::max(1u, std::thread::hardware_concurrency());
+  int n = 0;
+#ifdef __linux__
+  // The processors this process may use, as set by taskset, containers and job schedulers.
+  // hardware_concurrency() counts all that are online, and reads a file in /sys for it.
+  cpu_set_t set;
+  if (sched_getaffinity(0, sizeof set, &set) == 0) n = CPU_COUNT(&set);
+#endif
+  if (n < 1) n = (int)std::max(1u, std::thread::hardware_concurrency());
   const char* v = getenv("OMP_THREAD_LIMIT");
   const int limit = v ? atoi(v) : 0;
   if (limit > 0) n = std::min(n, limit);

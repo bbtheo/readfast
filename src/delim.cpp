@@ -77,6 +77,10 @@ static Rows split_rows(const char* p, const char* e, bool last, const Dialect& d
     s = q + 1;
   };
   for (; p < e && rows.size() < max_rows; p++) {
+    if (st == 1) {                // nothing else ends an unquoted field
+      while (p < e && *p != d.delim && *p != d.eol) p++;
+      if (p == e) break;
+    }
     int k = step(p, d, st);
     if (k == 1) { rows.f.emplace_back(s, p); s = p + 1; }
     else if (k == 2) finish(p);
@@ -240,6 +244,10 @@ void Engine::detect_other(Worker& w, uint32_t file, uint32_t first) {
     }
   }
   if (at < b.off || at >= b.off + b.avail) b.load(s, at, 4096, 0, d.eol);
+  if (!top_.empty() && b.off + b.avail - at >= top_.size() && !memcmp(b.p + (at - b.off), top_.data(), top_.size())) {
+    f.start = at + top_.size();   // the usual case
+    return;
+  }
   Rows rows;
   const char *p, *e;
   for (;;) {
@@ -327,6 +335,7 @@ void Engine::detect_first(Worker& worker, uint32_t file) {
     size_t tw = 1;
     char keep = dec_comma ? ';' : ',';
     for (char c : cand) {
+      if ((c == ' ' || c == ':') && top > 0.8) continue;
       if (!memchr(p, c, b.avail) || c == d.quote) continue;
       Dialect t = d;
       t.delim = c;
@@ -342,7 +351,7 @@ void Engine::detect_first(Worker& worker, uint32_t file) {
       }
       // The header must split as well, though it may lack a name for row names.
       if (r[0].size() == 1 || r[0].size() + 1 < w) sh *= 0.5;
-      if ((c == ' ' || c == ':') && (sh < 0.95 || top > 0.8 || one_time(r, t))) continue;
+      if ((c == ' ' || c == ':') && (sh < 0.95 || one_time(r, t))) continue;
       if (sh > top + 0.02 || (sh > top - 0.02 && w > tw && !(c == ' ' || c == ':'))) {
         top = std::max(sh, top);
         tw = w;
@@ -415,7 +424,9 @@ void Engine::detect_first(Worker& worker, uint32_t file) {
     } else if (h > ncol) {
       ncol = h;
     }
-    f.start += past_header(p, e, d);
+    const size_t n = past_header(p, e, d);
+    f.start += n;
+    if (n < (size_t)(e - p)) top_.assign(p, n);
   } else if (h > ncol) {
     ncol = h;
   }

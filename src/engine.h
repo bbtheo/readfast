@@ -360,6 +360,7 @@ class Engine {
   Source src_;            // stays open if there is just one file
   uint32_t open_ = UINT32_MAX;
   std::vector<std::string> head_;   // header of the first file
+  std::string top_;                 // the same as it is in the file, with its line end
   bool header_ = false;
   bool crlf_ = false;
   std::atomic<bool> stop_{false};
