@@ -423,6 +423,9 @@ void Engine::detect_first(Worker& worker, uint32_t file) {
     header = all_text || clash;
   }
 
+  const size_t last = rows.size() - 1;
+  if (rows[last].size()) row_bytes = (uint64_t)(rows[last].back().second - p) / (last + 1) + 1;
+
   size_t ncol = rows.size() > 1 ? w : h;
   std::vector<std::string> names;
   if (header) {

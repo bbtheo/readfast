@@ -1,4 +1,7 @@
 #include "engine.h"
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cstdarg>
@@ -413,8 +416,25 @@ template <class Slot, class H> static void grow_table(std::vector<Slot>& tab, H 
 
 // ---- dictionary columns ----
 size_t DictCol::limit = 60000;
+// Large ones are mapped: malloc() would keep them in the arena of the thread that asked first.
+Codes::~Codes() {
+#ifdef __linux__
+  if (size) { munmap(p, size); return; }
+#endif
+  free(p);
+}
 Codes::Codes(uint64_t n, int width) : width(width) {
-  p = (char*)malloc((size_t)n * (size_t)width + 1);
+  const size_t bytes = (size_t)n * (size_t)width + 1;
+#ifdef __linux__
+  if (bytes >= (size_t)1 << 20) {
+    void* m = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) throw std::bad_alloc();
+    p = (char*)m;
+    size = bytes;
+    return;
+  }
+#endif
+  p = (char*)malloc(bytes);
   if (!p) throw std::bad_alloc();
 }
 
@@ -443,7 +463,7 @@ void DictCol::merge(const Entry* e, size_t n, const char* from, uint64_t row0, s
     }
     codes.push_back(code);
   }
-  if (end_.size() > limit) full_ = true;
+  if (end_.size() > limit && end_.size() * 8 > n_) full_ = true;
 }
 
 template <class T> static void narrow(const uint32_t* from, char* to, size_t n) {
@@ -674,6 +694,11 @@ template <class F> void Engine::run(int threads, F f) {
   std::vector<std::thread> pool;
   for (int i = 1; i < threads; i++) {
     try { pool.emplace_back(body, i); } catch (...) { break; }   // carry on with fewer
+  }
+  if (chore && !pool.empty()) {
+    const std::function<void()> f = std::move(chore);
+    chore = nullptr;
+    try { f(); } catch (const Error& e) { fail(e.msg); }   // the threads have to be joined
   }
   body(0);
   for (auto& t : pool) t.join();
