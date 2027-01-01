@@ -935,7 +935,7 @@ bool Engine::settle() {
     c.active = false;
     c.kept = false;
     c.old = nullptr;
-    if (c.type == T_NA && c.blank) c.widen(T_STR);
+    if (c.cur == T_NA && c.blank) c.widen(T_STR);
     if (c.forced || c.cur == c.type) continue;
     c.from = c.type;
     c.type = (Type)c.cur.load();
